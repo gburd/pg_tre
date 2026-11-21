@@ -218,6 +218,11 @@ typedef struct LinCtx
     TrigramAccum *acc;
     MemoryContext cxt;
     int         flushes;    /* run_flush calls so far */
+    bool        pieces_unsafe;  /* a class position came from an inexactly
+                                 * inlined repetition; the exact-pieces (DNF)
+                                 * emission would correlate windows across
+                                 * concrete strings and drop real matches, so
+                                 * fall back to the sound CNF path */
 } LinCtx;
 
 static void lin_append_node(LinCtx *lc, const RegexAst *ast);
@@ -589,6 +594,33 @@ lin_append_node(LinCtx *lc, const RegexAst *ast)
                 for (i = 0; i < k; i++)
                     lin_append_node(lc, ast->u.rep.child);
 
+                /*
+                 * The exact-pieces (DNF) emission enumerates the run as a
+                 * product of independent positions, which is only sound when
+                 * each run position really is one character of every match.
+                 * A class position inlined from a repetition that a match may
+                 * hold MORE times than we inlined here (a variable count, or a
+                 * fixed count whose class child we inlined fewer than m times)
+                 * breaks that: 'a[bc]{2,5}d' inlines [a,[bc],[bc],d] and would
+                 * emit abbd|abcd|acbd|accd, yet 'abcbd' matches and equals none
+                 * of them -- its trigrams come from different concrete strings.
+                 * Mark the run pieces-unsafe so extraction keeps the sound CNF
+                 * path, which requires each trigram window on its own.  A fully
+                 * inlined fixed literal rep (k == m, class-free) stays safe.
+                 */
+                if ((ast->u.rep.max_rep != m || k < m) &&
+                    !lc->pieces_unsafe)
+                {
+                    int j;
+
+                    for (j = before; j < lc->run_n; j++)
+                        if (lc->run[j].n > 1)
+                        {
+                            lc->pieces_unsafe = true;
+                            break;
+                        }
+                }
+
                 if (ast->u.rep.max_rep != m && k == 1 &&
                     lc->flushes == flushes && lc->run_n - before <= 1)
                     run_flush(lc);
@@ -798,9 +830,11 @@ regex_extract_query(TreParseCtx *ctx, int32 max_cost, TrigramQuery *out)
      * try the tighter exact-pieces (DNF) emission for a classful run
      * before falling back to CNF.  lc.flushes == 0 means no ANY / alt /
      * min=0 rep / opaque byte split the run, so lc.run[0..run_n) is the
-     * entire required substring and PIECES is sound.
+     * entire required substring and PIECES is sound.  lc.pieces_unsafe
+     * means a class position came from an inexactly inlined repetition, so
+     * the per-string product would drop real matches -- keep CNF.
      */
-    if (lc.flushes == 0 && !acc.overflowed &&
+    if (lc.flushes == 0 && !lc.pieces_unsafe && !acc.overflowed &&
         try_build_run_pieces(&lc, max_cost, out, ctx->mcxt))
     {
         /* Same anchored-prefix SuRF range the CNF path records: a
