@@ -4,7 +4,7 @@
 %global pgname postgresql%{pgmajor}
 
 Name:           pg_tre
-Version:        4.6.6-dev
+Version:        4.6.6
 Release:        1%{?dist}
 Summary:        PostgreSQL approximate-regex index access method
 
