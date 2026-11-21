@@ -1,8 +1,16 @@
 # pg_tre status
 
-Released: **4.6.5** (2026-11).  See
+Released: **4.6.6** (2026-11).  See
 `CHANGELOG.md` for full release notes and `doc/design.md` for the
 architecture this file tracks against.
+
+4.6.6 fixes a wrong-answer bug introduced in 4.6.0: a `tre` index
+dropped rows for a character class under a repetition (`a[bc]{2,5}d`,
+`a[bc]{3}d`), returning fewer rows than a sequential scan.  The
+exact-pieces extraction correlated trigram windows across concrete
+strings; extraction now keeps the sound per-window conjunction for such
+patterns.  No on-disk change, no REINDEX; the fix applies to existing
+indexes at query time.
 
 4.6.5 adds a `pg19` output to the Nix flake, built against PostgreSQL
 19.0 from a pinned nixpkgs master revision (unstable still carries a

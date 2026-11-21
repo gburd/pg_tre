@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [4.6.6] - 2026-11-21 - Fix: index dropped rows for a class under a repetition
+
+**No on-disk change; no REINDEX either way.**  Upgrade from 4.6.5 with
+`ALTER EXTENSION pg_tre UPDATE`; the fix takes effect for every query
+against an existing index.
+
+### Fixed
+
+- **A `tre` index returned fewer rows than a sequential scan for a
+  character class under a repetition**, for example `col ~ 'a[bc]{2,5}d'`
+  or `col ~ 'a[bc]{3}d'` (equivalently `%~~ tre_pattern(..., 0)`).  This
+  is a wrong-answer bug: the dropped rows never reached the bitmap
+  recheck, so the recheck could not repair it.  Present from 4.6.0, where
+  the exact-pieces extraction was added, through 4.6.5; 4.5.x was
+  correct.
+
+  The exact-pieces emission enumerates a single contiguous run as a
+  product of independent single-character positions, one piece per
+  concrete string.  That is sound for literals and for a class that
+  occurs once, but not for a class position inlined from a repetition
+  fewer times than a match may hold it: `a[bc]{2,5}d` was extracted as
+  `abbd | abcd | acbd | accd`, and `abcbd` matches the pattern yet equals
+  none of those (its trigrams come from different concrete strings), so
+  the index skipped it.  Extraction now keeps the sound per-window
+  conjunction (CNF) whenever a class comes from such a repetition;
+  repetitions of literals and single class occurrences are unaffected.
+  No REINDEX: extraction is decided at query time.
+
 ## [4.6.5] - 2026-11-20 - Nix flake builds against PostgreSQL 19
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.4 with
