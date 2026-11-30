@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [4.6.7] - unreleased - PostgreSQL 19 across the flake, CI, and the upgrade matrix
+
+**No on-disk change; no REINDEX either way.**  Upgrade from 4.6.6 with
+`ALTER EXTENSION pg_tre UPDATE`.  No extension code changed; this
+release is packaging and CI.
+
+### Changed
+
+- **The Nix flake builds `pg17`, `pg18` and `pg19` from one nixpkgs
+  pin.**  4.6.5 added `pg19` through a second nixpkgs input pinned to a
+  master revision, because `nixos-unstable` still carried
+  `postgresql_19` at a release candidate.  Unstable now ships 19.0, so
+  that input is gone and `pg19` builds from the same pin as the other
+  majors.  `flake.lock` moves `nixpkgs` from 2026-06-10 to 2026-11-29,
+  which also brings the `pg17`/`pg18` outputs and their servers up from
+  17.10/18.4 to 17.12/18.7.  The flake also exposes the matching servers
+  as `postgresql17`, `postgresql18` and `postgresql19`.
+- **CI runs the flake TAP job for every major** (`nix .#pg17/18/19`,
+  each loaded into the flake's matching server), **the ASan job for
+  PostgreSQL 18 and 19**, and **the upgrade matrix on PostgreSQL 19**
+  for every release from 4.4.1 (the first that builds on 19) to 4.6.6.
+  `scripts/release-check.sh` builds all three flake targets.
+
+### Fixed
+
+- **macOS CI was not running.**  GitHub retired the `macos-14` runner
+  image, and from 2026-11-18 every macOS job failed in under a second
+  with "The configuration 'macos-14-arm64-us-default' is not
+  supported", so no release from 4.6.3 to 4.6.6 was built on macOS.
+  Those failures were misread at the time as runner shortages.  The
+  macOS jobs now run on `macos-15` and include PostgreSQL 19, which
+  Homebrew now ships as `postgresql@19`.
+
 ## [4.6.6] - 2026-11-21 - Fix: index dropped rows for a class under a repetition
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.5 with

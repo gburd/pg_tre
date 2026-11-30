@@ -604,7 +604,7 @@ toolchain (the vendored TRE and Lime submodules are pinned as flake
 inputs and built for you):
 
 ```bash
-nix build github:gburd/pg_tre#pg18   # or #pg17, #default (= pg18)
+nix build github:gburd/pg_tre#pg18   # or #pg17, #pg19, #default (= pg18)
 ```
 
 `$out` follows the PGXS layout:
@@ -616,7 +616,8 @@ $out/share/postgresql/extension/pg_tre--<ver>.sql   (+ upgrade scripts)
 ```
 
 The `.so` links only libc and libm (the vendored TRE is static), so it
-is ABI-portable into an official `postgres:18` Docker image. A common
+is ABI-portable into an official `postgres:NN` Docker image of the
+matching major (`#pg19` into `postgres:19`). A common
 container-deploy pattern is to overlay those three files into the
 image's `$(pg_config --pkglibdir)` and
 `$(pg_config --sharedir)/extension/` (e.g. via a ConfigMap +

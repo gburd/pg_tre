@@ -107,7 +107,7 @@ PG_CONFIG=$HOME/.pgrx/18.3/pgrx-install/bin/pg_config \
 Verifies a clean build with zero warnings, the regression suite
 passes, the bench smoke completes, no committed binaries landed,
 the flake's vendored-source pins match the submodules, and
-**`nix build .#pg18` succeeds**.
+**`nix build` of `.#pg17`, `.#pg18` and `.#pg19` succeeds**.
 
 The flake build is not redundant with the PGXS build. The flake
 pins `vendor/tre` and `vendor/lime` as its own inputs (it does not
@@ -256,7 +256,7 @@ breaking change in release notes.
 
 | Workflow              | Trigger                                  | Purpose                              |
 |-----------------------|------------------------------------------|--------------------------------------|
-| `ci.yml`              | PR, push to main                         | Build + test on PG18 (gcc, clang)    |
+| `ci.yml`              | PR, push to main                         | Build + test on PG17/18/19 (gcc, clang), flake TAP per major |
 | `formatting.yml`      | PR (src/**)                              | clang-format check                   |
 | `pgspot.yml`          | push to main, PR (sql/**)                | Extension SQL security scan          |
 | `upgrade-tests.yml`   | PR (sql/** or pg_tre.control), weekly    | ALTER EXTENSION UPDATE matrix        |

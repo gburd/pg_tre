@@ -214,7 +214,7 @@ either column and fail the test.
 4. Ensure all tests pass locally.
 5. Submit a pull request to `main`.
 
-All pull requests are tested against PostgreSQL 18 in CI. The
+All pull requests are tested against PostgreSQL 17, 18 and 19 in CI. The
 `upgrade-tests` workflow runs against every shipped version in
 the matrix when SQL or the control file changed.
 
