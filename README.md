@@ -615,6 +615,14 @@ $out/share/postgresql/extension/pg_tre.control
 $out/share/postgresql/extension/pg_tre--<ver>.sql   (+ upgrade scripts)
 ```
 
+Each major also has a `-server` output: that PostgreSQL with pg_tre
+already installed, built the nixpkgs `withPackages` way, so it finds
+the extension in its own library and extension directories:
+
+```bash
+nix build github:gburd/pg_tre#pg19-server   # or #pg17-server, #pg18-server
+```
+
 The `.so` links only libc and libm (the vendored TRE is static), so it
 is ABI-portable into an official `postgres:NN` Docker image of the
 matching major (`#pg19` into `postgres:19`). A common

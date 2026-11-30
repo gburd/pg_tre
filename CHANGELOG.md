@@ -22,9 +22,11 @@ release is packaging and CI.
   majors.  `flake.lock` moves `nixpkgs` from 2026-06-10 to 2026-11-29,
   which also brings the `pg17`/`pg18` outputs and their servers up from
   17.10/18.4 to 17.12/18.7.  The flake also exposes the matching servers
-  as `postgresql17`, `postgresql18` and `postgresql19`.
+  as `postgresql17`, `postgresql18` and `postgresql19`, and each server
+  with its pg_tre already installed as `pg17-server`, `pg18-server` and
+  `pg19-server` (nixpkgs `withPackages`).
 - **CI runs the flake TAP job for every major** (`nix .#pg17/18/19`,
-  each loaded into the flake's matching server), **the ASan job for
+  each through its `pgNN-server` output), **the ASan job for
   PostgreSQL 18 and 19**, and **the upgrade matrix on PostgreSQL 19**
   for every release from 4.4.1 (the first that builds on 19) to 4.6.6.
   `scripts/release-check.sh` builds all three flake targets.

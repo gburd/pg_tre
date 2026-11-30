@@ -1,8 +1,15 @@
 # pg_tre status
 
-Released: **4.6.6** (2026-11).  See
+Released: **4.6.6** (2026-11); in development: **4.6.7**.  See
 `CHANGELOG.md` for full release notes and `doc/design.md` for the
 architecture this file tracks against.
+
+4.6.7 makes PostgreSQL 19 a first-class target everywhere it was a
+special case: the Nix flake builds `pg17`, `pg18` and `pg19` from one
+nixpkgs pin (now 2026-11-29, with 17.12/18.7/19.0) and adds
+`pg17-server`/`pg18-server`/`pg19-server`; CI runs the flake TAP job,
+ASan and the upgrade matrix on 19, and macOS CI runs again on
+`macos-15` (it had not run since 4.6.2).  No extension code change.
 
 4.6.6 fixes a wrong-answer bug introduced in 4.6.0: a `tre` index
 dropped rows for a character class under a repetition (`a[bc]{2,5}d`,
