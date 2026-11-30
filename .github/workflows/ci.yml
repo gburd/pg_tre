@@ -17,15 +17,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        # GitHub retired the macos-14 image; a job on that label fails at
+        # once with "configuration ... is not supported".
+        os: [ubuntu-24.04, macos-15]
         pg: ['17', '18', '19']
         cc: [gcc, clang]
         exclude:
-          - os: macos-14
+          - os: macos-15
             cc: gcc
-          # Homebrew has no postgresql@19 yet.
-          - os: macos-14
-            pg: '19'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -164,19 +163,14 @@ jobs:
     # into "free(): invalid pointer" (gcc and the plain clang -O2 PGXS build
     # keep the locals in memory, so build-and-test above never saw it).
     # Run the gating TAP test against exactly what `nix build .#pgNN`
-    # ships, for every PostgreSQL major the flake builds.  pg18 loads into
-    # the flake's baseline PostgreSQL (.#postgresql), pg19 into
-    # postgresql_19 (.#postgresql19) from the pinned master nixpkgs.
-    name: nix .#${{ matrix.ext }} (clang LTO) / scan_cancel TAP
+    # ships, for every PostgreSQL major the flake builds, each loaded into
+    # the flake's matching server (.#postgresqlNN).
+    name: nix .#pg${{ matrix.pg }} (clang LTO) / scan_cancel TAP
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - ext: pg18
-            pg: postgresql
-          - ext: pg19
-            pg: postgresql19
+        pg: ['17', '18', '19']
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
@@ -185,11 +179,11 @@ jobs:
       - name: scan_cancel.pl against the flake build
         run: |
           set -euo pipefail
-          EXT=$(nix build --no-link --print-out-paths .#${{ matrix.ext }})
-          PG=$(nix build --no-link --print-out-paths .#${{ matrix.pg }}.out)
-          PGC=$(nix build --no-link --print-out-paths .#${{ matrix.pg }}.pg_config)
-          PGDEV=$(nix build --no-link --print-out-paths .#${{ matrix.pg }}.dev)
-          PGSRC=$(nix eval --raw .#${{ matrix.pg }}.src)
+          EXT=$(nix build --no-link --print-out-paths .#pg${{ matrix.pg }})
+          PG=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.out)
+          PGC=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.pg_config)
+          PGDEV=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.dev)
+          PGSRC=$(nix eval --raw .#postgresql${{ matrix.pg }}.src)
           nix build --no-link "$PGSRC"
           T=$(mktemp -d); mkdir -p "$T/src/test"
           cp -r "$PGSRC/src/test/perl" "$T/src/test/"

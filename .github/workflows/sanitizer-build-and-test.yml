@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ["18.0"]
+        pg: ["18.0", "19.0"]
 
     steps:
       - name: Lower ASLR entropy for AddressSanitizer (Ubuntu 24.04 runner)

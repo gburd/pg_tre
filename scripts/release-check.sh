@@ -96,11 +96,13 @@ echo "==> Flake build (the path consumers actually use)"
 # different routes to the vendored TRE tree and apply the patch differently
 # (git apply vs patch(1)).  Skip only if nix is unavailable.
 if command -v nix >/dev/null 2>&1; then
-    if ! nix build ".#pg18" --no-link 2>&1 | tail -20; then
-        echo "FAIL: nix build .#pg18 failed" >&2
-        exit 1
-    fi
-    echo "    nix build .#pg18 ok"
+    for t in pg17 pg18 pg19; do
+        if ! nix build ".#$t" --no-link 2>&1 | tail -20; then
+            echo "FAIL: nix build .#$t failed" >&2
+            exit 1
+        fi
+        echo "    nix build .#$t ok"
+    done
 else
     echo "    Skipped (nix not found) -- CI's nix job is then the only gate"
 fi
