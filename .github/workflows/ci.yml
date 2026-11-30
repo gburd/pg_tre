@@ -163,8 +163,10 @@ jobs:
     # into "free(): invalid pointer" (gcc and the plain clang -O2 PGXS build
     # keep the locals in memory, so build-and-test above never saw it).
     # Run the gating TAP test against exactly what `nix build .#pgNN`
-    # ships, for every PostgreSQL major the flake builds, each loaded into
-    # the flake's matching server (.#postgresqlNN).
+    # ships, for every PostgreSQL major the flake builds.  .#pgNN-server is
+    # the flake's matching server with that extension installed
+    # (nixpkgs withPackages), so no extension_control_path is needed --
+    # PostgreSQL 17 does not have that setting.
     name: nix .#pg${{ matrix.pg }} (clang LTO) / scan_cancel TAP
     runs-on: ubuntu-24.04
     strategy:
@@ -179,21 +181,14 @@ jobs:
       - name: scan_cancel.pl against the flake build
         run: |
           set -euo pipefail
-          EXT=$(nix build --no-link --print-out-paths .#pg${{ matrix.pg }})
-          PG=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.out)
-          PGC=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.pg_config)
+          PG=$(nix build --no-link --print-out-paths .#pg${{ matrix.pg }}-server)
+          PGC=$(nix build --no-link --print-out-paths .#pg${{ matrix.pg }}-server.pg_config)
           PGDEV=$(nix build --no-link --print-out-paths .#postgresql${{ matrix.pg }}.dev)
           PGSRC=$(nix eval --raw .#postgresql${{ matrix.pg }}.src)
           nix build --no-link "$PGSRC"
           T=$(mktemp -d); mkdir -p "$T/src/test"
           cp -r "$PGSRC/src/test/perl" "$T/src/test/"
-          # Load the flake's extension into the flake's PostgreSQL without
-          # copying the store: PostgreSQL searches these paths.
-          cat > "$T/tre.conf" <<EOF
-          shared_preload_libraries = '$EXT/lib/pg_tre'
-          dynamic_library_path = '$EXT/lib:\$libdir'
-          extension_control_path = '$EXT/share/postgresql:\$system'
-          EOF
+          echo "shared_preload_libraries = 'pg_tre'" > "$T/tre.conf"
           TEMP_CONFIG="$T/tre.conf" PATH="$PG/bin:$PGC/bin:$PATH" \
             PERL5LIB="$T/src/test/perl" \
             PG_REGRESS="$PGDEV/lib/pgxs/src/test/regress/pg_regress" \

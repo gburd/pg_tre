@@ -206,6 +206,13 @@
           postgresql17 = pkgs.postgresql_17;
           postgresql18 = pkgs.postgresql_18;
           postgresql19 = pkgs.postgresql_19;
+          # Each server with its matching pg_tre already installed, the
+          # nixpkgs `withPackages` way: `nix run .#pg19-server -- --version`,
+          # or put its bin/ on PATH and initdb.  Needs no
+          # extension_control_path, which PostgreSQL 17 does not have.
+          pg17-server = pkgs.postgresql_17.withPackages (_: [ self.packages.${system}.pg17 ]);
+          pg18-server = pkgs.postgresql_18.withPackages (_: [ self.packages.${system}.pg18 ]);
+          pg19-server = pkgs.postgresql_19.withPackages (_: [ self.packages.${system}.pg19 ]);
         };
 
         devShells.default = pkgs.mkShell {
