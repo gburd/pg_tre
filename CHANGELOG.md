@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [4.6.7] - unreleased - PostgreSQL 19 across the flake and CI; sparsemap fixes
+## [4.6.7] - 2026-12-06 - PostgreSQL 19 across the flake and CI; sparsemap fixes
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.6 with
 `ALTER EXTENSION pg_tre UPDATE`.  No pg_tre source changed; this release

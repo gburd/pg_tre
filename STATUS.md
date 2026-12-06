@@ -1,6 +1,6 @@
 # pg_tre status
 
-Released: **4.6.6** (2026-11); in development: **4.6.7**.  See
+Released: **4.6.7** (2026-12).  See
 `CHANGELOG.md` for full release notes and `doc/design.md` for the
 architecture this file tracks against.
 
