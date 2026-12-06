@@ -6,14 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [4.6.7] - unreleased - PostgreSQL 19 across the flake, CI, and the upgrade matrix
+## [4.6.7] - unreleased - PostgreSQL 19 across the flake and CI; sparsemap fixes
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.6 with
-`ALTER EXTENSION pg_tre UPDATE`.  No extension code changed; this
-release is packaging and CI.
+`ALTER EXTENSION pg_tre UPDATE`.  No pg_tre source changed; this release
+is packaging, CI, and a vendored-library update.
 
 ### Changed
 
+- **Vendored sparsemap is a pre-release snapshot.**  pg_tre now vendors
+  sparsemap commit 2f157f5, the head of sparsemap's unreleased
+  `wip/c-runfast` branch: 5.9.0 plus three commits that are in no
+  sparsemap release yet.  Their header is unchanged, so the vendored
+  `sparsemap.h` and `SM_VERSION_STRING` still read 5.9.0 even though the
+  code is newer.  This breaks the usual rule of vendoring only a tagged
+  sparsemap release; the next pg_tre release vendors the tagged release
+  that carries these fixes.  The three commits:
+  - `sm_rank` counted every slot after a sparse chunk's NONE slot 64
+    positions too low.  pg_tre reaches this code through
+    `sm_cardinality`, but sparsemap's own encoder never writes a NONE
+    slot below a data slot, so indexes pg_tre built were not affected.
+  - `sm_split` could move half of the members and still report
+    success when a buffer was too small; it is now all-or-nothing.
+    pg_tre does not call `sm_split`.
+  - The run iterator decodes each word with count-trailing-zeros, two
+    steps per run instead of one per bit, and the fused set
+    cardinalities count window by window.  pg_tre's bulk-add path
+    (`sm_add_many_grow`, used by index builds and pending-list merges)
+    goes through that iterator.
+
+  No wire-format change and no struct size change.
 - **The Nix flake builds `pg17`, `pg18` and `pg19` from one nixpkgs
   pin.**  4.6.5 added `pg19` through a second nixpkgs input pinned to a
   master revision, because `nixos-unstable` still carried

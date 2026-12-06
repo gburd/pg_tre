@@ -9,7 +9,10 @@ special case: the Nix flake builds `pg17`, `pg18` and `pg19` from one
 nixpkgs pin (now 2026-11-29, with 17.12/18.7/19.0) and adds
 `pg17-server`/`pg18-server`/`pg19-server`; CI runs the flake TAP job,
 ASan and the upgrade matrix on 19, and macOS CI runs again on
-`macos-15` (it had not run since 4.6.2).  No extension code change.
+`macos-15` (it had not run since 4.6.2).  It also vendors a pre-release
+sparsemap snapshot (5.9.0 plus three unreleased fixes from sparsemap's
+`wip/c-runfast` branch; the vendored version string still reads 5.9.0).
+No pg_tre source change, no on-disk change, no REINDEX.
 
 4.6.6 fixes a wrong-answer bug introduced in 4.6.0: a `tre` index
 dropped rows for a character class under a repetition (`a[bc]{2,5}d`,
