@@ -382,9 +382,9 @@ extern "C" {
 #endif
 
 /** Library version (kept in sync with meson.build's project(version: ...)). */
-#define SM_VERSION_STRING "5.9.0"
+#define SM_VERSION_STRING "5.10.0"
 #define SM_VERSION_MAJOR  5
-#define SM_VERSION_MINOR  9
+#define SM_VERSION_MINOR  10
 #define SM_VERSION_PATCH  0
 
 /** Handle to a sparsemap instance.
@@ -744,6 +744,20 @@ void sm_init(sm_t *map, uint8_t *data, size_t size);
  * Unlike sm_init(), this does not clear the buffer.  It calculates the
  * used size from the buffer contents, making it suitable for deserializing a
  * previously-populated bitmap.
+ *
+ * Bytes that do not form a valid map leave \a map the empty map (the
+ * buffer's header is zeroed).  Shapes older releases wrote are rewritten
+ * in place to the current form without changing a member: a MIXED word
+ * of all zeros or all ones becomes a flag, a NONE slot below a data slot
+ * becomes ZEROS, and an RLE capacity that is not a multiple of 2048
+ * becomes roundup(length, 2048).
+ *
+ * NB: 5.8.5 and earlier wrote an RLE run of up to 2^31 - 1 bits in one
+ * chunk, and the current form splits a run longer than 0x7FFFF800 bits
+ * in two, which needs 16 more bytes per such run.  When \a size leaves
+ * less room than that past the stream, sm_open sets errno to ENOSPC,
+ * leaves \a data unchanged, and makes \a map the empty map of capacity
+ * 0.  Open such a buffer with sm_open_copy(), which allocates the room.
  *
  * @param[in,out] map   Pointer to an uninitialized sm_t.
  * @param[in]     data  Buffer containing serialized bitmap data.
@@ -1732,10 +1746,10 @@ double sm_jaccard_index(const sm_t *a, const sm_t *b);
  * @param[in]     arr  Array of indices (any order).
  * @param[in]     n    Length of `arr`.
  * @returns true if every add succeeded; false if a scratch allocation
- *          failed or any add returned SPARSEMAP_IDX_MAX (capacity
- *          exhausted -- use sm_add_many_grow to grow instead).  An
- *          input holding SM_IDX_MAX is rejected whole: false with
- *          errno=EINVAL and the map unchanged.
+ *          failed, or with errno=ENOSPC when the result does not fit
+ *          the map's buffer (use sm_add_many_grow to grow instead).
+ *          On false the map is unchanged.  An input holding SM_IDX_MAX
+ *          is rejected whole: false with errno=EINVAL.
  */
 bool sm_add_many(sm_t *map, const uint64_t *arr, size_t n);
 
@@ -1970,13 +1984,23 @@ sm_t *sm_union_inplace(sm_t *dst, const sm_t *src);
 
 /** @brief In-place intersection: `dst := dst INT src`.
  *
- * Result always shrinks or stays same; never reallocates.
+ * The result is built in a scratch map and copied into dst.  Its
+ * encoding can be larger than dst's (an RLE run cut into a sparse
+ * pattern), in which case dst grows and may be relocated, as for
+ * sm_union_inplace.  Always assign the result.
+ *
+ * @returns The (possibly relocated) dst.  NULL on allocation failure,
+ *          with dst unchanged.
  */
 sm_t *sm_intersection_inplace(sm_t *dst, const sm_t *src);
 
 /** @brief In-place difference: `dst := dst \ src`.
  *
- * Result always shrinks or stays same; never reallocates.
+ * Same contract as sm_intersection_inplace(): removing members can
+ * still enlarge the encoding, so dst may grow and be relocated.
+ *
+ * @returns The (possibly relocated) dst.  NULL on allocation failure,
+ *          with dst unchanged.
  */
 sm_t *sm_difference_inplace(sm_t *dst, const sm_t *src);
 
@@ -2026,6 +2050,15 @@ bool sm_flip_range(sm_t *map, uint64_t lo, uint64_t hi);
  *   - sum of chunk sizes + SM_SIZEOF_OVERHEAD == m_data_used
  *   - no chunk overlaps the span of the one before it
  *   - bit SM_IDX_MAX is not set (it is not a member)
+ *   - every stored MIXED payload word has both a set and an unset bit
+ *     (the writers store all-zero and all-one words as flags)
+ *   - no NONE slot sits below a data slot of a sparse chunk
+ *   - every RLE chunk's capacity is a positive multiple of 2048, at
+ *     most 0x7FFFF800; a run that reaches 2^64 ends its chunk there
+ *
+ * This is the form every writer produces.  sm_open(), sm_open_copy()
+ * and sm_deserialize() rewrite the older shapes it rejects before they
+ * validate, so it only fails on bytes built some other way.
  *
  * Useful as an after-deserialize sanity check.
  *

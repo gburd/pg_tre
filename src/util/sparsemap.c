@@ -539,9 +539,10 @@ enum __SM_CHUNK_INFO {
 	SM_NEEDS_TO_SHRINK = 2
 };
 
-/* Check (f) in sm_validate finds the highest data-bearing slot by masking
- * the HIGH bit of every flag (0xAAAA...).  That is only right while ONES
- * and MIXED are exactly the two flags with the high bit set. */
+/* Check (f) in sm_validate and __sm_canon_none find the highest
+ * data-bearing slot by masking the HIGH bit of every flag (0xAAAA...).
+ * That is only right while ONES and MIXED are exactly the two flags with
+ * the high bit set. */
 _Static_assert((SM_PAYLOAD_ONES & 2) != 0 && (SM_PAYLOAD_MIXED & 2) != 0 &&
     (SM_PAYLOAD_NONE & 2) == 0 && (SM_PAYLOAD_ZEROS & 2) == 0,
     "check (f) in sm_validate relies on the flag encoding");
@@ -2038,10 +2039,10 @@ __sm_chunk_scan(const __sm_chunk_t *chunk, const __sm_idx_t start,
 
 		for (j = 0; j < SM_FLAGS_PER_INDEX_BYTE; j++) {
 			const size_t flags = SM_CHUNK_GET_FLAGS(b, j);
-			if (flags == SM_PAYLOAD_NONE) {
-				/* No capacity in this slot, do not advance position. */
-			} else if (flags == SM_PAYLOAD_ZEROS) {
-				/* All zeroes -- no set bits to skip or scan. */
+			if (flags == SM_PAYLOAD_NONE ||
+			    flags == SM_PAYLOAD_ZEROS) {
+				/* No set bits.  A NONE slot still keeps its 64
+				 * positions, as in sm_contains and sm_rank. */
 				pos += SM_BITS_PER_VECTOR;
 			} else if (flags == SM_PAYLOAD_ONES) {
 				if (skip >= SM_BITS_PER_VECTOR) {
@@ -4273,17 +4274,261 @@ sm_init(sm_t *map, uint8_t *data, const size_t size)
 }
 
 /*
- * Drop every chunk that holds no member from a chunk-mode map read from
- * untrusted bytes, before it is validated.  The writers never leave one
- * (sm_validate rejects them), but 5.8.5's sm_split could, and the
- * readers answer inconsistently on one: sm_minimum and sm_maximum
- * report an empty sparse chunk's edge, and the RLE readers count a
- * length-0 run as its full capacity.  An empty chunk holds no member,
- * so dropping it keeps the set.  The walk stops at the first chunk
- * that does not fit in m_data_used; sm_validate rejects that map.
+ * Remove `len` bytes at m_data offset `at` from a map's used bytes,
+ * shifting the bytes after them down.  NB: `at` counts from m_data, so
+ * it includes the chunk-count header, and m_data_used must too.
  */
 static void
-__sm_drop_empty_chunks(sm_t *map)
+__sm_canon_cut(sm_t *map, size_t at, size_t len)
+{
+	memmove(map->m_data + at, map->m_data + at + len,
+	    map->m_data_used - at - len);
+	map->m_data_used -= len;
+}
+
+/*
+ * Turn every MIXED slot of the sparse chunk at chunk-data offset `off`
+ * whose payload word is all zeros or all ones into a ZEROS or ONES flag,
+ * dropping the word.  Those slots hold the same members either way; the
+ * writers only store the flag form.  Returns the bytes removed.  NB: the
+ * whole chunk must lie inside m_data_used.
+ */
+static size_t
+__sm_canon_mixed(sm_t *map, size_t off)
+{
+	uint8_t *d = __sm_get_chunk_data(map, off) + SM_SIZEOF_OVERHEAD;
+	__sm_bitvec_t desc = __sm_load_u64(d);
+	size_t at = (size_t)(d - map->m_data) + sizeof(__sm_bitvec_t);
+	size_t removed = 0;
+	size_t s;
+
+	for (s = 0; s < SM_FLAGS_PER_INDEX; s++) {
+		__sm_bitvec_t w;
+		if (SM_CHUNK_GET_FLAGS(desc, s) != SM_PAYLOAD_MIXED) {
+			continue;
+		}
+		w = __sm_load_u64(map->m_data + at);
+		if (w != 0 && w != ~(__sm_bitvec_t)0) {
+			at += sizeof(__sm_bitvec_t);
+			continue;
+		}
+		SM_CHUNK_SET_FLAGS(desc, s,
+		    w == 0 ? SM_PAYLOAD_ZEROS : SM_PAYLOAD_ONES);
+		__sm_canon_cut(map, at, sizeof(__sm_bitvec_t));
+		removed += sizeof(__sm_bitvec_t);
+	}
+	__sm_store_u64(d, desc);
+	return (removed);
+}
+
+/*
+ * Turn every NONE flag below the highest data-bearing slot of a sparse
+ * descriptor into ZEROS and return the new descriptor.  A NONE slot and
+ * a ZEROS slot both hold no member at the same 64 positions; only the
+ * capacity differs, and NONE there is the shape check (f) of
+ * sm_validate rejects.  The flag occupies no payload word either way,
+ * so the chunk keeps its size.
+ */
+static __sm_bitvec_t
+__sm_canon_none(__sm_bitvec_t desc)
+{
+	const __sm_bitvec_t hi = desc & SM_DESC_HI_BITS;
+	__sm_bitvec_t below;
+	if (hi == 0) {
+		return (desc);
+	}
+	/* Bits up to and including the highest data slot's flag pair. */
+	below = ~(__sm_bitvec_t)0 >> SM_CLZ64(hi);
+	/* NONE (2#01) to ZEROS (2#00) clears the low bit of each NONE
+	 * flag in range; no other flag has the 01 pattern. */
+	return (desc & ~((__sm_desc_none_mask(desc) >> 1) & below));
+}
+
+/* Bytes one extra RLE piece of a split takes: its start and descriptor. */
+#define SM_CANON_PIECE (SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t))
+
+/*
+ * The pieces after the first that an RLE run of `length` bits splits
+ * into.  The writers since 5.9.0 cap a run at SM_CHUNK_RLE_MAX_BODY
+ * bits, and the 31-bit length field holds less than twice that, so the
+ * answer is 0 or 1.
+ */
+static inline size_t
+__sm_canon_extra_pieces(size_t length)
+{
+	return (length > SM_CHUNK_RLE_MAX_BODY ?
+	        (length - 1) / SM_CHUNK_RLE_MAX_BODY :
+	        0);
+}
+
+/* roundup(length, SM_CHUNK_MAX_CAPACITY): the capacity a writer gives a
+ * run of `length` bits when it lays the run down. */
+static inline size_t
+__sm_canon_rle_capacity(size_t length)
+{
+	return ((length + SM_CHUNK_MAX_CAPACITY - 1) / SM_CHUNK_MAX_CAPACITY *
+	    SM_CHUNK_MAX_CAPACITY);
+}
+
+/*
+ * True when an RLE capacity has the form the writers store: a positive
+ * multiple of SM_CHUNK_MAX_CAPACITY, at most SM_CHUNK_RLE_MAX_BODY.  A
+ * writer lays a run down with capacity roundup(length, 2048) and keeps
+ * the capacity when sm_remove shortens the run from its end, so any
+ * such multiple at or above the length occurs.
+ */
+static inline bool
+__sm_rle_capacity_ok(size_t capacity)
+{
+	return (capacity > 0 && capacity % SM_CHUNK_MAX_CAPACITY == 0 &&
+	    capacity <= SM_CHUNK_RLE_MAX_BODY);
+}
+
+/*
+ * Give the RLE chunk at chunk-data offset `off` a capacity of the form
+ * the writers store (__sm_rle_capacity_ok), and split a run longer than
+ * SM_CHUNK_RLE_MAX_BODY into SM_CHUNK_RLE_MAX_BODY-bit pieces, as the
+ * writers since 5.9.0 do (5.8.5 grew one RLE chunk to 2^31 - 1 bits).
+ * Older writers also left capacities that are not a multiple of 2048,
+ * anything up to 0x7FFFFFFF or below 2048, and sm_union and sm_add near
+ * the end of such a chunk built maps sm_validate rejects; those become
+ * roundup(length, 2048).  A capacity already of the writers' form is
+ * left alone, so a canonical stream keeps its bytes.  No member moves:
+ * the run and its start stay put.  The new capacity never reaches the
+ * next chunk, because that chunk starts on a 2048 boundary at or past
+ * start + length.  A split piece starts on a 2048 boundary too, since
+ * SM_CHUNK_RLE_MAX_BODY is a multiple of 2048, and a run that ends at
+ * 2^64 still does: start + length <= 2^64 bounds every piece.
+ *
+ * Returns the number of chunks added.  A split that does not fit the
+ * buffer's capacity is skipped, leaving a run sm_validate rejects; the
+ * entry points reserve the room first (__sm_canon_split_need).  NB: the
+ * chunk must lie inside m_data_used with a length in (0, capacity].
+ */
+static size_t
+__sm_canon_rle(sm_t *map, size_t off)
+{
+	uint8_t *p = __sm_get_chunk_data(map, off);
+	const __sm_idx_t start = __sm_load_idx(p);
+	__sm_chunk_t chunk;
+	size_t length;
+	size_t extra;
+	size_t i;
+
+	__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+	length = __sm_chunk_rle_get_length(&chunk);
+	extra = __sm_canon_extra_pieces(length);
+	if (extra == 0) {
+		if (!__sm_rle_capacity_ok(__sm_chunk_rle_get_capacity(&chunk))) {
+			__sm_chunk_rle_set_capacity(&chunk,
+			    __sm_canon_rle_capacity(length));
+		}
+		return (0);
+	}
+	if (extra * SM_CANON_PIECE > __sm_cap(map) - map->m_data_used) {
+		return (0);
+	}
+	/* The first piece stays here; each later one follows the piece
+	 * before it.  Only the last piece can be shorter. */
+	__sm_chunk_rle_set_capacity(&chunk, SM_CHUNK_RLE_MAX_BODY);
+	__sm_chunk_rle_set_length(&chunk, SM_CHUNK_RLE_MAX_BODY);
+	for (i = 1; i <= extra; i++) {
+		const size_t rest = length - i * SM_CHUNK_RLE_MAX_BODY;
+		const size_t len = rest < SM_CHUNK_RLE_MAX_BODY ? rest :
+		    SM_CHUNK_RLE_MAX_BODY;
+		const size_t at = SM_SIZEOF_OVERHEAD + off + i * SM_CANON_PIECE;
+		SM_ALIGNAS(__sm_bitvec_t) uint8_t piece[SM_CANON_PIECE];
+		__sm_chunk_t pc;
+		__sm_store_idx(piece,
+		    start + (__sm_idx_t)(i * SM_CHUNK_RLE_MAX_BODY));
+		memset(piece + SM_SIZEOF_OVERHEAD, 0, sizeof(__sm_bitvec_t));
+		__sm_chunk_init(&pc, piece + SM_SIZEOF_OVERHEAD);
+		__sm_chunk_set_rle(&pc);
+		__sm_chunk_rle_set_capacity(&pc, __sm_canon_rle_capacity(len));
+		__sm_chunk_rle_set_length(&pc, len);
+		memmove(map->m_data + at + SM_CANON_PIECE, map->m_data + at,
+		    map->m_data_used - at);
+		memcpy(map->m_data + at, piece, SM_CANON_PIECE);
+		map->m_data_used += SM_CANON_PIECE;
+	}
+	__sm_set_chunk_count(map, __sm_get_chunk_count(map) + extra);
+	return (extra);
+}
+
+/*
+ * The bytes __sm_canonicalize's RLE splits will add to `map`.  It walks
+ * the same chunks __sm_canonicalize does and stops where it stops.  The
+ * other rewrites only shrink the stream, so a map with this many free
+ * bytes past m_data_used can always be canonicalized in place.
+ */
+static size_t
+__sm_canon_split_need(const sm_t *map)
+{
+	size_t count;
+	size_t i;
+	size_t off = 0;
+	size_t need = 0;
+	if (map->m_data_used < SM_SIZEOF_OVERHEAD || __sm_is_small(map)) {
+		return (0);
+	}
+	count = __sm_get_chunk_count(map);
+	for (i = 0; i < count; i++) {
+		__sm_chunk_t chunk;
+		size_t size;
+		if (SM_SIZEOF_OVERHEAD + off + SM_SIZEOF_OVERHEAD +
+		        sizeof(__sm_bitvec_t) >
+		    map->m_data_used) {
+			break;
+		}
+		__sm_chunk_init(&chunk,
+		    __sm_get_chunk_data(map, off) + SM_SIZEOF_OVERHEAD);
+		size = SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+		if (SM_SIZEOF_OVERHEAD + off + size > map->m_data_used) {
+			break;
+		}
+		if (__sm_chunk_is_rle(&chunk)) {
+			const size_t len = __sm_chunk_rle_get_length(&chunk);
+			if (len > __sm_chunk_rle_get_capacity(&chunk)) {
+				break;
+			}
+			need += __sm_canon_extra_pieces(len) * SM_CANON_PIECE;
+		}
+		off += size;
+	}
+	return (need);
+}
+
+/*
+ * Rewrite a chunk-mode map read from untrusted bytes into the canonical
+ * form sm_validate checks, before it is validated, without changing a
+ * member.  Older writers left shapes the current ones never do, and the
+ * readers answer inconsistently on them, so sm_validate rejects them in
+ * memory and the decode entry points (sm_open, sm_open_copy and
+ * sm_deserialize) fix them here instead of refusing the file:
+ *
+ *   - A chunk that holds no member is dropped.  5.8.5's sm_split could
+ *     leave one; sm_minimum and sm_maximum reported an empty sparse
+ *     chunk's edge, and the RLE readers counted a length-0 run as its
+ *     full capacity.
+ *   - A MIXED payload word of all zeros or all ones becomes a ZEROS or
+ *     ONES flag (writers through 5.2.0 stored them).  sm_maximum and
+ *     sm_minimum reported a bit that is not a member, and sm_is_empty
+ *     said false with sm_cardinality 0.
+ *   - A NONE flag below a data-bearing slot becomes ZEROS (writers
+ *     through 5.2.0 left them).  sm_offset shifted the NONE along and
+ *     built a map sm_validate rejects.
+ *   - An RLE capacity that is not a positive multiple of 2048 up to
+ *     SM_CHUNK_RLE_MAX_BODY becomes roundup(length, 2048), and a run
+ *     longer than SM_CHUNK_RLE_MAX_BODY is split (see __sm_canon_rle).
+ *
+ * Canonicalization is the identity on a canonical stream, so it is
+ * idempotent.  Only a split grows the stream; the caller reserves
+ * __sm_canon_split_need bytes past m_data_used first.  The walk stops at
+ * the first chunk that does not fit in m_data_used, or whose run is
+ * longer than its capacity; sm_validate rejects that map.
+ */
+static void
+__sm_canonicalize(sm_t *map)
 {
 	size_t count;
 	size_t i;
@@ -4307,17 +4552,54 @@ __sm_drop_empty_chunks(sm_t *map)
 			return;
 		}
 		if (__sm_chunk_is_empty_any(&chunk)) {
-			uint8_t *p = __sm_get_chunk_data(map, off);
-			memmove(p, p + size,
-			    map->m_data_used -
-			        (SM_SIZEOF_OVERHEAD + off + size));
-			map->m_data_used -= size;
+			__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off, size);
 			__sm_set_chunk_count(map,
 			    __sm_get_chunk_count(map) - 1);
-		} else {
-			off += size;
+			continue;
 		}
+		if (!__sm_chunk_is_rle(&chunk)) {
+			size -= __sm_canon_mixed(map, off);
+			chunk.m_data[0] = __sm_canon_none(chunk.m_data[0]);
+			if (__sm_chunk_is_empty_any(&chunk)) {
+				__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off,
+				    size);
+				__sm_set_chunk_count(map,
+				    __sm_get_chunk_count(map) - 1);
+				continue;
+			}
+		} else if (__sm_chunk_rle_get_length(&chunk) >
+		    __sm_chunk_rle_get_capacity(&chunk)) {
+			return;
+		} else {
+			const size_t added = __sm_canon_rle(map, off);
+			size += added * SM_CANON_PIECE;
+			count += added;
+			i += added;
+		}
+		off += size;
 	}
+}
+
+/*
+ * Make room in a map the library owns for __sm_canonicalize's splits,
+ * then canonicalize it.  Returns the map, which may have moved, or NULL
+ * after freeing it when the larger buffer cannot be allocated.
+ */
+static sm_t *
+__sm_canonicalize_owned(sm_t *map)
+{
+	const size_t need = __sm_canon_split_need(map);
+	if (need > __sm_cap(map) - map->m_data_used) {
+		sm_t *m = sm_set_data_size(map, NULL,
+		    (map->m_data_used + need + 7) & ~(size_t)7);
+		if (m == NULL) {
+			sm_free(map);
+			return (NULL);
+		}
+		map = m;
+	}
+	__sm_canonicalize(map);
+	return (map);
 }
 
 /**
@@ -4386,7 +4668,18 @@ sm_open(sm_t *map, uint8_t *data, const size_t size)
 	 * with an empty (valid) map -- the same contract sm_deserialize
 	 * already enforces. */
 	if (claimed_count == walked_count) {
-		__sm_drop_empty_chunks(map);
+		/* A split that does not fit the caller's buffer: leave the
+		 * buffer as it is, so the caller can retry with sm_open_copy
+		 * or a larger buffer, and make the map the empty map of
+		 * capacity 0, as for a buffer too short for the header. */
+		if (__sm_canon_split_need(map) >
+		    __sm_cap(map) - map->m_data_used) {
+			__sm_set_cap_kind(map, 0, SM_WRAPPED);
+			map->m_data_used = 0;
+			errno = ENOSPC;
+			return;
+		}
+		__sm_canonicalize(map);
 	}
 	if (claimed_count != walked_count || !sm_validate(map)) {
 		__sm_store_u64(&map->m_data[0], 0);
@@ -4435,7 +4728,10 @@ sm_open_copy(const uint8_t *data, size_t n, size_t slack)
 		/* Untrusted bytes: reject anything not structurally valid
 		 * rather than returning a half-parsed map. */
 		if (claimed_count == walked_count) {
-			__sm_drop_empty_chunks(m);
+			m = __sm_canonicalize_owned(m);
+			if (m == NULL) {
+				return (NULL);
+			}
 		}
 		if (claimed_count != walked_count || !sm_validate(m)) {
 			sm_free(m);
@@ -5401,7 +5697,9 @@ sm_remove(sm_t *map, const uint64_t idx)
 	}
 	{
 		const uint64_t rc = __sm_map_unset(map, idx, true);
-		__sm_try_demote(map);
+		if (rc != SM_IDX_MAX) {
+			__sm_try_demote(map);
+		}
 		return (rc);
 	}
 }
@@ -5827,6 +6125,7 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 	__sm_card_invalidate(map);
 
 	if ((small || empty_chunk) && idx < SM_SMALL_MAX_BITS) {
+		const size_t used = map->m_data_used;
 		uint64_t rc;
 		uint64_t maxbit;
 		if (empty_chunk) {
@@ -5841,6 +6140,12 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		}
 		rc = __sm_small_add(map, idx);
 		if (rc == SM_IDX_MAX) {
+			/* A failed add leaves the map as it was, so put back
+			 * the empty chunk-mode header written above. */
+			if (empty_chunk) {
+				__sm_set_chunk_count(map, 0);
+				map->m_data_used = used;
+			}
 			return (SM_IDX_MAX); /* ENOSPC: caller may grow */
 		}
 		if (cur != NULL) {
@@ -5856,22 +6161,32 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		return (idx);
 	}
 
-	/* Chunk-mode path (promote first if the map is still small). */
-	if (small) {
-		if (!__sm_promote(map)) {
-			return (SM_IDX_MAX); /* ENOSPC: caller may grow */
-		}
-		if (cur != NULL) {
-			__sm_cursor_reset(cur);
-		}
-	}
+	/* Chunk-mode path (promote first if the map is still small).  The
+	 * small body is at most 136 bytes; keep a copy so an
+	 * insert that does not fit after the promote can put it back. */
 	{
-		const uint64_t rc = __sm_map_set(map, idx, true, cur);
+		uint8_t saved[SM_SIZEOF_OVERHEAD +
+		    SM_SMALL_MAX_WORDS * sizeof(uint64_t)];
+		const size_t used = map->m_data_used;
+		uint64_t rc;
+		if (small) {
+			memcpy(saved, map->m_data, used);
+			if (!__sm_promote(map)) {
+				return (SM_IDX_MAX); /* ENOSPC: caller may grow */
+			}
+			if (cur != NULL) {
+				__sm_cursor_reset(cur);
+			}
+		}
+		rc = __sm_map_set(map, idx, true, cur);
 		if (rc != SM_IDX_MAX) {
 			__sm_try_demote(map);
 			if (cur != NULL && __sm_is_small(map)) {
 				__sm_cursor_reset(cur);
 			}
+		} else if (small) {
+			memcpy(map->m_data, saved, used);
+			map->m_data_used = used;
 		}
 		return (rc);
 	}
@@ -6253,7 +6568,7 @@ sm_get_size(sm_t *map)
 	 * chunk-walking size recompute must not run on a small body. */
 	if (__sm_is_small(map))
 		return (map->m_data_used);
-	if (map->m_data_used) {
+	if (map->m_data_used >= SM_SIZEOF_OVERHEAD) {
 		const size_t size = __sm_get_size_impl(map);
 		if (size != map->m_data_used) {
 			map->m_data_used = size;
@@ -6264,7 +6579,12 @@ sm_get_size(sm_t *map)
 		});
 		return (map->m_data_used);
 	}
-	return (map->m_data_used = __sm_get_size_impl(map));
+	/* Fewer used bytes than the header (a fresh sm_wrap): every reader
+	 * takes the uninitialized header slot as the empty map (see
+	 * __sm_get_chunk_count).  Report the empty map's size, and do not
+	 * walk the slot and store a size derived from it, which would make
+	 * the garbage header live. */
+	return (SM_SIZEOF_OVERHEAD);
 }
 
 /**
@@ -9080,6 +9400,7 @@ __sm_add_many_core(sm_t **mapp, const uint64_t *arr, size_t n, bool may_grow)
 	 */
 	if (!may_grow && __sm_cap(*mapp) < result->m_data_used) {
 		sm_free(result);
+		errno = ENOSPC;
 		return (false);
 	}
 
@@ -9950,6 +10271,21 @@ __sm_replace_buffer(sm_t *dst, sm_t *result)
 	return (dst);
 }
 
+/*
+ * Install the out-of-place result of an in-place set operation.  The
+ * set-op constructors return NULL both for an empty result and when an
+ * allocation fails, so `empty` (computed by the caller without
+ * allocating) says which it was: a NULL result for a non-empty answer is
+ * an allocation failure, reported as NULL with dst untouched.
+ */
+static sm_t *
+__sm_inplace_finish(sm_t *dst, sm_t *result, bool empty)
+{
+	if (result == NULL && !empty)
+		return (NULL);
+	return (__sm_replace_buffer(dst, result));
+}
+
 sm_t *
 sm_union_inplace(sm_t *dst, const sm_t *src)
 {
@@ -9964,12 +10300,14 @@ sm_union_inplace(sm_t *dst, const sm_t *src)
 			return (NULL);
 		return (__sm_replace_buffer(dst, copy));
 	}
-	return (__sm_replace_buffer(dst, sm_union(dst, src)));
+	/* Both sides are non-empty, so the union is too. */
+	return (__sm_inplace_finish(dst, sm_union(dst, src), false));
 }
 
 sm_t *
 sm_intersection_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	if (sm_is_empty(dst))
@@ -9978,30 +10316,40 @@ sm_intersection_inplace(sm_t *dst, const sm_t *src)
 		sm_clear(dst);
 		return (dst);
 	}
-	return (__sm_replace_buffer(dst, sm_intersection(dst, src)));
+	r = sm_intersection(dst, src);
+	return (__sm_inplace_finish(dst, r, r == NULL && !sm_overlap(dst, src)));
 }
 
 sm_t *
 sm_difference_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	if (sm_is_empty(dst) || sm_is_empty(src))
 		return (dst);
-	return (__sm_replace_buffer(dst, sm_difference(dst, src)));
+	r = sm_difference(dst, src);
+	return (__sm_inplace_finish(dst, r,
+	    r == NULL && !sm_nonempty_difference(dst, src)));
 }
 
 sm_t *
 sm_xor_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	/* XOR with nothing is a no-op; XOR into nothing is a copy of src. */
 	if (sm_is_empty(src))
 		return (dst);
-	if (sm_is_empty(dst))
-		return (__sm_replace_buffer(dst, sm_copy(src)));
-	return (__sm_replace_buffer(dst, sm_xor(dst, src)));
+	if (sm_is_empty(dst)) {
+		r = sm_copy(src);
+		if (r == NULL)
+			return (NULL);
+		return (__sm_replace_buffer(dst, r));
+	}
+	r = sm_xor(dst, src);
+	return (__sm_inplace_finish(dst, r, r == NULL && sm_equals(dst, src)));
 }
 
 /* -------------------------------------------------------------------
@@ -10094,6 +10442,21 @@ sm_validate(const sm_t *map)
 		    __sm_chunk_rle_get_length(&chunk) > capacity) {
 			return (false);
 		}
+		/* (j) an RLE chunk's capacity is a positive multiple of 2048
+		 * no larger than SM_CHUNK_RLE_MAX_BODY (__sm_rle_capacity_ok),
+		 * which with (a) also bounds the run.  The writers lay a run
+		 * down with capacity roundup(length, 2048) and keep it when
+		 * sm_remove shortens the run from its end.  sm_union and
+		 * sm_add next to the end of any other capacity built maps
+		 * this function rejects.  A run that reaches 2^64 needs no
+		 * exception: its start is a multiple of 2048, so the chunk
+		 * ends exactly at 2^64, which (c) allows.  The decode entry
+		 * points rewrite older capacities (__sm_canonicalize), so
+		 * only a map built in memory can fail here. */
+		if (__sm_chunk_is_rle(&chunk) &&
+		    !__sm_rle_capacity_ok(capacity)) {
+			return (false);
+		}
 		/* (h) every chunk holds a member: the writers drop a chunk
 		 * once it empties, and the readers disagree on an empty one
 		 * (the RLE readers count a length-0 run as its capacity, and
@@ -10101,43 +10464,52 @@ sm_validate(const sm_t *map)
 		if (__sm_chunk_is_empty_any(&chunk)) {
 			return (false);
 		}
-		/* (f) sparse descriptor shape: every data-bearing slot
-		 * (SM_PAYLOAD_ONES / SM_PAYLOAD_MIXED) must lie within the
-		 * chunk's measured capacity.  __sm_chunk_get_capacity reports
-		 * SM_CHUNK_MAX_CAPACITY minus 64 bits per SM_PAYLOAD_NONE flag
-		 * wherever that flag sits, but the slot-indexed readers (rank /
-		 * cardinality / select / minimum / maximum) place a slot's bits
-		 * at its fixed position slot*64 while the capacity-bounded
-		 * readers (contains / next_member) stop at start+capacity.  When
-		 * a NONE flag sits below a data-bearing slot the two disagree:
-		 * sm_cardinality counts the high slot's bits, sm_next_member /
-		 * sm_contains skip them.  The encoder never emits such a chunk
-		 * (every data-bearing slot it writes fits inside the reduced
-		 * capacity), so reject any crafted buffer that violates this --
-		 * it is the one sparse shape sm_validate used to accept while
-		 * the readers answered inconsistently.  NONE in slot 31 is the
-		 * RLE marker and is handled by the RLE path above.
+		/* (f) sparse descriptor shape: no SM_PAYLOAD_NONE flag sits
+		 * below a data-bearing slot (SM_PAYLOAD_ONES / MIXED).  A NONE
+		 * flag removes 64 bits from __sm_chunk_get_capacity wherever it
+		 * sits, while every reader addresses slot s at s * 64, so a
+		 * NONE below a data slot either pushes data past the capacity
+		 * (contains / next_member then skip it while rank and
+		 * cardinality count it) or leaves a capacity that sm_offset
+		 * shifts into a map this check rejects.  The writers only emit
+		 * NONE above the highest data slot, and the decode entry points
+		 * rewrite a lower one to ZEROS (__sm_canonicalize).  NONE in
+		 * slot 31 is the RLE marker, handled by the RLE path above.
 		 *
 		 * Slot s occupies descriptor bits 2s+1:2s, and ONES (2#11) and
 		 * MIXED (2#10) are exactly the flags whose HIGH bit is set (the
 		 * _Static_assert after the SM_PAYLOAD_* enum pins this).  So
 		 * hi = desc & 0xAAAA... has bit 2s+1 set iff slot s carries
-		 * data; hi == 0 means no data slot (accept); otherwise the top
-		 * set bit 63 - clz(hi) is odd, = 2s+1 for the highest data slot
-		 * s, and halving it gives s (0..31, so (s+1)*64 cannot
-		 * overflow).  One mask and one count-leading-zeros per chunk:
-		 * the 5.8.1 form scanned all 32 slots and cost ~75% of
-		 * sm_open_copy on real maps.  SM_CLZ64 is undefined at 0, hence
-		 * the hi != 0 guard. */
+		 * data, and the bits up to the top set bit of hi cover every
+		 * slot up to the highest data slot.  The NONE mask has bit 2s+1
+		 * set iff slot s is NONE; any overlap is a NONE below data.
+		 * SM_CLZ64 is undefined at 0, hence the hi != 0 guard. */
 		if (!__sm_chunk_is_rle(&chunk)) {
-			const __sm_bitvec_t hi = chunk.m_data[0] &
-			    (__sm_bitvec_t)UINT64_C(0xAAAAAAAAAAAAAAAA);
-			if (hi != 0) {
-				const size_t highest_data =
-				    (size_t)(63 - SM_CLZ64(hi)) / 2;
-				if ((highest_data + 1) *
-				        (size_t)SM_BITS_PER_VECTOR > capacity)
-					return (false);
+			const __sm_bitvec_t hi = chunk.m_data[0] & SM_DESC_HI_BITS;
+			if (hi != 0 &&
+			    (__sm_desc_none_mask(chunk.m_data[0]) &
+			        (~(__sm_bitvec_t)0 >> SM_CLZ64(hi))) != 0) {
+				return (false);
+			}
+			/* (i) every stored MIXED word holds both a set and an
+			 * unset bit.  The writers store an all-zero word as a
+			 * ZEROS flag and an all-one word as a ONES flag, and the
+			 * readers disagree on the other form: a MIXED word of 0
+			 * made sm_maximum and sm_minimum report a bit that is
+			 * not a member and sm_is_empty say false with
+			 * sm_cardinality 0.  The decode entry points rewrite it
+			 * (__sm_canonicalize), so only a map built in memory
+			 * can fail here.  The payload words follow the
+			 * descriptor, and chunk_size counted them above. */
+			{
+				const size_t nwords =
+				    chunk_size / sizeof(__sm_bitvec_t);
+				size_t k;
+				for (k = 1; k < nwords; k++) {
+					const __sm_bitvec_t w = chunk.m_data[k];
+					if (w == 0 || w == ~(__sm_bitvec_t)0)
+						return (false);
+				}
 			}
 		}
 		/* (c) [start, start + capacity) must not extend past the
@@ -10443,7 +10815,10 @@ sm_deserialize(const uint8_t *in, size_t n)
 	map->m_data_used = body_len;
 
 	/* Validate the result; reject malformed input. */
-	__sm_drop_empty_chunks(map);
+	map = __sm_canonicalize_owned(map);
+	if (map == NULL) {
+		return (NULL);
+	}
 	if (!sm_validate(map)) {
 		sm_free(map);
 		return (NULL);
@@ -11681,7 +12056,14 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 			break;
 		}
 		__sm_chunk_init(&chunk, src + SM_SIZEOF_OVERHEAD);
-		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk)) {
+		/* An RLE chunk whose run ends at or below idx holds only
+		 * members below idx, even when its capacity reaches past
+		 * idx: it stays in `map` whole, like a chunk entirely to the
+		 * left.  Separating it at idx would leave an empty chunk in
+		 * one map or the other. */
+		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk) &&
+		    !(__sm_chunk_is_rle(&chunk) &&
+		        idx - start >= __sm_chunk_rle_get_length(&chunk))) {
 			in_middle = true;
 			break;
 		}
@@ -12016,8 +12398,8 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
  * chunks they move, so a short buffer on either side used to stop it
  * part-way: members ended up in both maps, or in neither, while both
  * still passed sm_validate.  Snapshot the used bytes of both maps first
- * and restore them when the body reports ENOSPC.  The copy is O(map
- * size), the same order as the split itself.
+ * and restore them whenever the body fails.  The copy is O(map size),
+ * the same order as the split itself.
  */
 uint64_t
 sm_split(sm_t *map, uint64_t idx, sm_t *other)
@@ -12049,8 +12431,11 @@ sm_split(sm_t *map, uint64_t idx, sm_t *other)
 	errno = 0;
 	rc = __sm_split_body(map, idx, other);
 	err = errno;
-	if (rc == SM_IDX_MAX && err == ENOSPC) {
-		/* Neither buffer moved: the body never reallocates them. */
+	if (rc == SM_IDX_MAX) {
+		/* Neither buffer moved: the body never reallocates them.
+		 * Restore on every failure, not only ENOSPC: a median split
+		 * with no split point (fewer than two members) returns here
+		 * after promoting a small-set map in place. */
 		memcpy(map->m_data, save_map, used_map);
 		map->m_data_used = used_map;
 		memcpy(other->m_data, save_other, used_other);
@@ -14130,10 +14515,12 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: idxs MUST be sorted ascending. */
+	/* Contract: idxs MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(idxs[q] >= idxs[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {
@@ -14217,10 +14604,12 @@ sm_select_many(const sm_t *map, const uint64_t *ks, uint64_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: ks MUST be sorted ascending. */
+	/* Contract: ks MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(ks[q] >= ks[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {
