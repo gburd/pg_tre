@@ -68,7 +68,7 @@ posting_leaf_budget(void)
  * Every serialized sparsemap is at least its 8-byte header (the empty map
  * is exactly 8), and pg_tre stores lengths straight from sm_get_size().
  * A shorter stored length can only be page corruption -- and must be
- * caught BEFORE sm_wrap/sm_open: sparsemap's sm_open reads the 8-byte
+ * caught BEFORE the map is opened: sparsemap reads the 8-byte
  * header unconditionally, so a 1..7-byte buffer is over-read, and for a
  * stored length 0 the library would trust a header the page never held
  * (found while qualifying sparsemap 5.8.1; present in every version).
@@ -85,6 +85,78 @@ posting_check_sm_len(Size n, const char *what, BlockNumber blk)
                         what, (size_t) n),
                  BlockNumberIsValid(blk) ? errdetail("Posting leaf block %u.", blk) : 0,
                  errhint("REINDEX the index to rebuild it.")));
+}
+
+/*
+ * Open a stored sparsemap as a private, library-owned copy.  Returns NULL
+ * when the bytes are not a valid map; the caller reports the corruption.
+ *
+ * sparsemap 5.10.0 rewrites shapes older releases wrote (pg_tre <= 3.2.1
+ * vendored them) into the current form on load, which can shrink the
+ * stream: so sm_get_size() may legitimately differ from the stored length.
+ * A size mismatch over a byte-identical prefix means no rewrite happened,
+ * so the stored length runs past the map (or its chunk count was lowered):
+ * corrupt.  A truncated or inflated stream already fails sm_open_copy().
+ */
+static sm_t *
+posting_open_stored_sm(const uint8 *bytes, Size n)
+{
+    sm_t   *sm = sm_open_copy(bytes, n, 64);
+    Size    sz;
+
+    if (sm == NULL)
+        return NULL;
+    sz = sm_get_size(sm);
+    if (sz != n && memcmp(sm_get_data(sm), bytes, Min(sz, n)) == 0)
+    {
+        sm_free(sm);
+        return NULL;
+    }
+    return sm;
+}
+
+/*
+ * The stored length of the sparsemap at the front of an inline blob that
+ * may carry a pre-3.0 per-TID payload after it, or 0 when no prefix of
+ * the blob is a valid map.
+ *
+ * sm_get_size() of the opened map cannot answer this: sparsemap may have
+ * rewritten (and shrunk) a legacy stream on load.  A prefix shorter than
+ * the stored map cuts a chunk, which sm_open_copy() rejects, and any longer
+ * prefix opens; so the stored length is the shortest prefix that opens.
+ * Every map is a whole number of 8-byte words.  The common case (no
+ * payload, nothing rewritten) costs one open.
+ */
+static Size
+posting_stored_sm_len(const uint8 *blob, Size n)
+{
+    sm_t   *whole = sm_open_copy(blob, n, 0);
+    Size    lo = 1;
+    Size    hi = n / 8;
+
+    if (whole == NULL)
+        return 0;
+    if (sm_get_size(whole) == n)
+    {
+        sm_free(whole);
+        return n;
+    }
+    sm_free(whole);
+
+    while (lo < hi)
+    {
+        Size    mid = lo + (hi - lo) / 2;
+        sm_t   *sm = sm_open_copy(blob, mid * 8, 0);
+
+        if (sm != NULL)
+        {
+            sm_free(sm);
+            hi = mid;
+        }
+        else
+            lo = mid + 1;
+    }
+    return lo * 8;
 }
 
 static inline bool
@@ -825,7 +897,7 @@ scan_release_current(PgTrePostingScan *s)
 {
     if (s->smap != NULL)
     {
-        free(s->smap);
+        sm_free(s->smap);
         s->smap = NULL;
     }
     if (BufferIsValid(s->pinned_buf))
@@ -844,45 +916,20 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
     /* Inline case: serve exactly once. */
     if (s->inline_data != NULL && !s->served_inline)
     {
-        /* Wrap over a palloc'd copy so we own stable storage.
-         * Call sm_open so m_data_used reflects the serialized
-         * content (wrap alone leaves m_data_used=0). */
-        uint8 *buf;
-
+        /*
+         * Guard the inline posting blob.  This is the COMMON case -- most
+         * postings live inline in an upper leaf and never occupy a
+         * posting_leaf page at all -- so it is the site that matters most.
+         * Unchecked, a damaged blob would read as zero TIDs with no error.
+         */
         posting_check_sm_len(s->inline_bytes, "inline", InvalidBlockNumber);
-        buf = (uint8 *) palloc(s->inline_bytes);
-        memcpy(buf, s->inline_data, s->inline_bytes);
-        s->smap = sm_wrap(buf, s->inline_bytes);
-        if (s->smap != NULL)
-        {
-            sm_open(s->smap, buf, s->inline_bytes);
-
-            /*
-             * Guard the inline posting blob.  This is the COMMON case -- most
-             * postings live inline in an upper leaf and never occupy a
-             * posting_leaf page at all -- so it is the site that matters most.
-             *
-             * sparsemap 5.6.0 validates on open, and because sm_open() returns
-             * void it cannot report failure: it substitutes an EMPTY map for
-             * bytes it rejects.  Unchecked, a damaged blob then reads as zero
-             * TIDs with no error.
-             *
-             * The test is sm_get_size() != the length we handed it, NOT
-             * sm_validate().  sm_validate is useless here: the substituted
-             * empty map is itself structurally valid, so it returns true on
-             * every corruption (verified -- 0 of 4 detected).  The
-             * substitution resets m_data_used to the empty-map overhead, so a
-             * size mismatch detects it exactly: 4 of 4 corruptions caught,
-             * with no false positive on any map shape pg_tre emits.
-             */
-            if (s->inline_bytes > 0 &&
-                sm_get_size(s->smap) != s->inline_bytes)
-                ereport(ERROR,
-                        (errcode(ERRCODE_DATA_CORRUPTED),
-                         errmsg("pg_tre: corrupt inline sparsemap in posting "
-                                "for this trigram"),
-                         errhint("REINDEX the index to rebuild it.")));
-        }
+        s->smap = posting_open_stored_sm(s->inline_data, s->inline_bytes);
+        if (s->smap == NULL)
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_tre: corrupt inline sparsemap in posting "
+                            "for this trigram"),
+                     errhint("REINDEX the index to rebuild it.")));
         s->served_inline = true;
         *out = s->smap;
         if (min_tid_blk) *min_tid_blk = 0;
@@ -900,7 +947,6 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
         PgTrePostingLeafHeader *hdr =
             (PgTrePostingLeafHeader *) PageGetContents(page);
         uint8  *sm_bytes = (uint8 *) hdr + MAXALIGN(sizeof(*hdr));
-        uint8  *copy;
 
         if (!posting_leaf_header_valid(hdr))
         {
@@ -919,35 +965,18 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
             posting_check_sm_len(hdr->sparsemap_bytes, "leaf", bad_blk);
         }
 
-        /* Copy bytes out so the caller's sparsemap survives unlock. */
-        copy = (uint8 *) palloc(hdr->sparsemap_bytes + 8);
-        memcpy(copy, sm_bytes, hdr->sparsemap_bytes);
-
-        s->smap = sm_wrap(copy, hdr->sparsemap_bytes);
-        if (s->smap != NULL)
+        /* A private copy, so the caller's sparsemap survives unlock. */
+        s->smap = posting_open_stored_sm(sm_bytes, hdr->sparsemap_bytes);
+        if (s->smap == NULL)
         {
             BlockNumber bad_blk = s->cur_blk;
 
-            sm_open(s->smap, copy, hdr->sparsemap_bytes);
-
-            /*
-             * Same guard as the inline path above: a size mismatch means
-             * sparsemap 5.6.0 rejected these bytes and substituted an empty
-             * map, which would otherwise read as zero TIDs with no error.
-             * (sm_validate cannot be used for this -- the substituted map is
-             * valid.)  A page pg_tre wrote always matches, because
-             * sparsemap_bytes is exactly sm_get_size() at write time.
-             */
-            if (hdr->sparsemap_bytes > 0 &&
-                sm_get_size(s->smap) != hdr->sparsemap_bytes)
-            {
-                UnlockReleaseBuffer(buf);
-                ereport(ERROR,
-                        (errcode(ERRCODE_DATA_CORRUPTED),
-                         errmsg("pg_tre: corrupt sparsemap in posting leaf "
-                                "at block %u", bad_blk),
-                         errhint("REINDEX the index to rebuild it.")));
-            }
+            UnlockReleaseBuffer(buf);
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_tre: corrupt sparsemap in posting leaf "
+                            "at block %u", bad_blk),
+                     errhint("REINDEX the index to rebuild it.")));
         }
         s->pinned_buf = InvalidBuffer;   /* already copied; release */
         UnlockReleaseBuffer(buf);
@@ -1308,21 +1337,12 @@ repack_inline_posting(PgTreTidPacking pk, const uint8 *in, Size in_bytes,
     if (needs_migration)
         *needs_migration = false;
 
-    /* Open a copy so we can read members; sm_get_size() on the copy
-     * yields the true serialized sparsemap prefix length. */
-    smap = sm_open_copy(in, in_bytes, 64);
+    sm_size = posting_stored_sm_len(in, in_bytes);
+    smap = (sm_size > 0) ? sm_open_copy(in, sm_size, 64) : NULL;
     if (smap == NULL)
         ereport(ERROR,
                 (errcode(ERRCODE_DATA_CORRUPTED),
                  errmsg("pg_tre: corrupt inline posting (sparsemap open failed)")));
-    sm_size = sm_get_size(smap);
-    if (sm_size > in_bytes)
-    {
-        sm_free(smap);
-        ereport(ERROR,
-                (errcode(ERRCODE_DATA_CORRUPTED),
-                 errmsg("pg_tre: corrupt inline posting (sparsemap > blob)")));
-    }
 
     has_payload = (in_bytes > sm_size);
     if (has_payload)
@@ -1765,29 +1785,26 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
      * order, so we walk both in lockstep.
      */
     posting_check_sm_len(smap_size, "leaf", blkno);
-    smap = sm_wrap(sm_bytes, smap_size);
-    if (smap != NULL)
-    {
-        sm_open(smap, sm_bytes, smap_size);
 
-        /*
-         * Same guard: sparsemap 5.6.0's sm_open replaces bytes it rejects with
-         * an empty map, and this loop would then repack the leaf as though it
-         * genuinely held no TIDs -- turning a corrupt page into PERMANENT
-         * silent data loss.  Fail loudly instead.
-         */
-        if (smap_size > 0 && sm_get_size(smap) != smap_size)
-            ereport(ERROR,
-                    (errcode(ERRCODE_DATA_CORRUPTED),
-                     errmsg("pg_tre: corrupt sparsemap in posting leaf "
-                            "at block %u during vacuum", blkno),
-                     errhint("REINDEX the index to rebuild it.")));
-    }
+    /*
+     * Open a copy, never the page itself: sparsemap rewrites legacy shapes
+     * (and zeroes the header of bytes it rejects) in the buffer it opens,
+     * which on the shared page would be an unlogged change.  A corrupt map
+     * must fail loudly; repacking it as though it held no TIDs would turn a
+     * corrupt page into permanent silent data loss.
+     */
+    smap = posting_open_stored_sm(sm_bytes, smap_size);
+    if (smap == NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_CORRUPTED),
+                 errmsg("pg_tre: corrupt sparsemap in posting leaf "
+                        "at block %u during vacuum", blkno),
+                 errhint("REINDEX the index to rebuild it.")));
 
     member = SM_IDX_MAX;
     {
     sm_cursor_t mcur = SM_CURSOR_INIT;
-    while (smap != NULL && (member = sm_next_member(smap, member, &mcur)) != SM_IDX_MAX)
+    while ((member = sm_next_member(smap, member, &mcur)) != SM_IDX_MAX)
     {
         ItemPointerData iptr;
         bool    dead;
@@ -1849,8 +1866,7 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
     }
     }
 
-    if (smap != NULL)
-        free(smap);
+    sm_free(smap);
 
     if (out_remaining)
         *out_remaining = (uint64) keep_n;
@@ -1996,8 +2012,7 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
     return removed;
 
 corrupt:
-    if (smap != NULL)
-        free(smap);
+    sm_free(smap);
     if (keep_tids)
         pfree(keep_tids);
     if (new_payload)

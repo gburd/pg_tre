@@ -2,22 +2,16 @@
 --
 -- A corrupt on-page sparsemap must ERROR, not read as zero TIDs.
 --
--- sparsemap 5.6.0 validates on open.  sm_open() cannot report failure (it
--- returns void), so for bytes it rejects it substitutes an EMPTY map.  Left
--- unchecked that turns a damaged posting leaf into silently-wrong query
--- results -- and, worse, a VACUUM of that leaf would repack it as though it
--- genuinely held no TIDs, making the loss permanent.
+-- sparsemap validates on open and refuses bytes that are not a valid map.
+-- Left unchecked a damaged posting leaf would read as zero TIDs, and a VACUUM
+-- of that leaf would repack it as though it genuinely held no TIDs, making
+-- the loss permanent.
 --
--- pg_tre therefore cross-checks, after every sm_open(), that the map still
--- reports the byte count it was handed -- sm_get_size(map) != n -- and raises
--- ERRCODE_DATA_CORRUPTED with a REINDEX hint on all three read paths
--- (inline blob, out-of-line leaf, vacuum repack).
---
--- Note sm_validate() is NOT the right predicate and was measured to be
--- useless here: the empty map sm_open substitutes is itself structurally
--- valid, so sm_validate returns true on every corruption (0 of 4 detected).
--- The size cross-check catches 4 of 4 with no false positive on any map shape
--- pg_tre emits.
+-- pg_tre therefore opens every stored map with sm_open_copy() and raises
+-- ERRCODE_DATA_CORRUPTED with a REINDEX hint, on all three read paths
+-- (inline blob, out-of-line leaf, vacuum repack), when the open fails or when
+-- the map's size disagrees with the stored length without sparsemap 5.10.0
+-- having rewritten a legacy shape.
 --
 -- This test only asserts the NEGATIVE half -- that a healthy index built and
 -- read by this version never trips the guard -- because deliberately
@@ -62,7 +56,7 @@ SELECT count(*) AS seq_solo   FROM smguard WHERE body ~ 'solo';
 SELECT count(*) AS seq_sparse FROM smguard WHERE body ~ 'sparse';
 RESET enable_indexscan; RESET enable_bitmapscan;
 
--- The vacuum path takes the other guarded sm_wrap()+sm_open() site: deleting
+-- The vacuum path takes the other guarded open site: deleting
 -- rows and vacuuming walks posting leaves through it.  This must not error.
 DELETE FROM smguard WHERE body = 'dense' AND id % 3 = 0;
 VACUUM smguard;
