@@ -155,8 +155,9 @@ pg_tre_upgrade_page_to_latest(Page page)
         case 7:
         case 8:
         case 9:
+        case 10:
             /*
-             * Non-range pages: byte-identical across v3..v10.  We
+             * Non-range pages: byte-identical across v3..v11.  We
              * just need to flip the per-page version stamp below.
              * v6 -> v7 (Phase B1 run catalog), v7 -> v8 (posting-
              * page coalescing), v8 -> v9 (dense recycle / sparsemap
