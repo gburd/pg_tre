@@ -20,6 +20,7 @@
 
 #include "postgres.h"
 
+#include "miscadmin.h"
 #include "utils/memutils.h"
 
 #include "pg_tre/hash.h"
@@ -55,6 +56,16 @@ linearize_literals(const RegexAst *ast, int32 *buf, int buf_cap, int *pos)
 
     if (ast == NULL)
         return 0;
+
+    /*
+     * Bound recursion against the C stack.  The k>0 (tiling)
+     * extraction path reaches this walker directly, without the
+     * check_stack_depth() that guards the k=0 extractor
+     * (lin_append_node, extract.c), so a pathologically long or
+     * deeply nested literal concat would otherwise recurse until
+     * the backend overflows its stack and crashes.
+     */
+    check_stack_depth();
 
     switch (ast->kind)
     {
