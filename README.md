@@ -711,14 +711,15 @@ See [NOTICE](NOTICE) for the full attribution.
 
 Open issues and PRs at
 [codeberg.org/gregburd/pg_tre](https://codeberg.org/gregburd/pg_tre).
-CI runs on both Forgejo Actions (primary, at Codeberg) and GitHub
-Actions (mirror). See `.forgejo/workflows/` and
-`.github/workflows/`.
+CI runs in GitHub Actions on the mirror,
+[github.com/gburd/pg_tre](https://github.com/gburd/pg_tre); see
+`.github/workflows/`.  The Forgejo workflow in `.forgejo/workflows/`
+does not run, because no runner is registered at Codeberg.
 
-Docs are auto-published on each push to `main`:
-- Codeberg Pages: `https://gregburd.codeberg.page/pg_tre/`
-  (served from the `pages` branch)
-- GitHub Pages: repo Settings → Pages → Source: GitHub Actions
+Each push to `main` publishes the docs to
+[GitHub Pages](https://gburd.github.io/pg_tre/).  The copy at
+`https://gregburd.codeberg.page/pg_tre/` dates from June 2026, since
+only the Forgejo workflow updates it.
 
 Dependency updates are automated on both platforms:
 - GitHub: [`.github/dependabot.yml`](.github/dependabot.yml) drives

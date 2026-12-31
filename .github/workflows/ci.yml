@@ -5,9 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
-  # Allow a manual run from the Actions tab. Needed because the GitHub
-  # repo is a push-mirror of Codeberg: mirror syncs update refs via the
-  # API and do NOT fire `push` events, so on:push never triggers here.
+  # Allow a manual run on a branch: on:push covers only main and tags.
   workflow_dispatch:
 
 # Read vendor/lime (submodule and flake input) from its GitHub mirror, so a

@@ -1,9 +1,8 @@
 # Forgejo Actions workflow for pg_tre on Codeberg.
 #
-# Runs on Codeberg's CI runners (https://codeberg.org/actions).
-# Forgejo Actions is GitHub Actions-compatible, so this workflow
-# mirrors .github/workflows/ci.yml; the GitHub side is for the
-# read-only mirror.
+# This workflow does not run: no Forgejo runner is registered for the
+# repository.  CI runs in .github/workflows/ on the GitHub mirror; see
+# RELEASING.md.
 name: CI
 
 on:
@@ -241,9 +240,7 @@ jobs:
           # (the TRE progress-hook patch is generated against one specific
           # TRE tree).  v3.2.3 shipped exactly that way.
           #
-          # The GitHub mirror had this check, but GitHub is a push-mirror of
-          # Codeberg and mirror syncs do not fire push events -- so it never
-          # ran on the release.  It belongs here, where CI actually runs.
+          # .github/workflows/ci.yml runs the same comparison.
           bash scripts/flake-check-revs.sh
 
       - name: Verify STATUS.md is populated
