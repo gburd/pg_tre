@@ -25,10 +25,10 @@
 -- rejects pg_tre's own output, this test fails loudly instead of the index
 -- quietly erroring in production.
 CREATE EXTENSION IF NOT EXISTS pg_tre;
-psql:test/sql/sparsemap_corrupt_guard.sql:34: NOTICE:  extension "pg_tre" already exists, skipping
+psql:test/sql/sparsemap_corrupt_guard.sql:28: NOTICE:  extension "pg_tre" already exists, skipping
 CREATE EXTENSION
 DROP TABLE IF EXISTS smguard CASCADE;
-psql:test/sql/sparsemap_corrupt_guard.sql:36: NOTICE:  table "smguard" does not exist, skipping
+psql:test/sql/sparsemap_corrupt_guard.sql:30: NOTICE:  table "smguard" does not exist, skipping
 DROP TABLE
 CREATE TABLE smguard (id bigserial PRIMARY KEY, body text);
 CREATE TABLE
