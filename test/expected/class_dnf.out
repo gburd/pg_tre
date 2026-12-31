@@ -92,6 +92,36 @@ FROM (VALUES
  t
 (1 row)
 
+-- Every row with either alternative deleted and vacuumed away: the union of
+-- two emptied postings is empty, not an error.
+CREATE TABLE cdt_gone (id int, s text);
+CREATE TABLE
+INSERT INTO cdt_gone
+SELECT g, (ARRAY['xabcx ', 'xabdx ', 'other '])[1 + g % 3] || g
+  FROM generate_series(1, 60000) g;
+INSERT 0 60000
+SET client_min_messages = warning;
+SET
+CREATE INDEX ON cdt_gone USING tre (s);
+CREATE INDEX
+RESET client_min_messages;
+RESET
+DELETE FROM cdt_gone WHERE s LIKE 'xab%';
+DELETE 40000
+VACUUM cdt_gone;
+VACUUM
+SET enable_seqscan = off;
+SET
+SELECT count(*) AS gone FROM cdt_gone WHERE s ~ 'ab[cd]';
+ gone 
+------
+    0
+(1 row)
+
+RESET enable_seqscan;
+RESET
+DROP TABLE cdt_gone;
+DROP TABLE
 DROP TABLE cdt;
 DROP TABLE
 DROP FUNCTION cdt_agree(text);

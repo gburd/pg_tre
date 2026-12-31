@@ -91,6 +91,18 @@ pending_capacity(void)
     return (int) (body / sizeof(PgTrePendingEntry));
 }
 
+/* The page's entry count, checked before anything indexes by it. */
+static int
+pending_n_entries(const PgTrePendingHeader *hdr, BlockNumber blk)
+{
+    if (hdr->n_entries > (uint32) pending_capacity())
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_CORRUPTED),
+                 errmsg("pg_tre: corrupt pending-list page at block %u", blk),
+                 errhint("REINDEX the index to rebuild it.")));
+    return (int) hdr->n_entries;
+}
+
 static void
 pending_page_init(Page page)
 {
@@ -395,7 +407,7 @@ pg_tre_pending_scan(Relation index, PgTrePendingCallback callback, void *ctx)
         PgTrePendingHeader *hdr = pending_header(page);
         PgTrePendingEntry  *ent = pending_entries(page);
         BlockNumber next = hdr->next_page;
-        int n = hdr->n_entries;
+        int n = pending_n_entries(hdr, blk);
         int i;
 
         for (i = 0; i < n; i++)
@@ -489,7 +501,7 @@ pg_tre_pending_scan_watermark(Relation index, PgTrePendingCallback callback,
         PgTrePendingHeader *hdr = pending_header(page);
         PgTrePendingEntry  *ent = pending_entries(page);
         BlockNumber next = hdr->next_page;
-        int n = hdr->n_entries;
+        int n = pending_n_entries(hdr, blk);
         int i;
 
         /* On the watermark tail page, consume only the snapshotted prefix. */
@@ -534,6 +546,14 @@ pg_tre_pending_scan_watermark(Relation index, PgTrePendingCallback callback,
             break;
         blk = next;
     }
+
+    /* The caller truncates up to the tail, so it must have been reached. */
+    if (blk == InvalidBlockNumber)
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_CORRUPTED),
+                 errmsg("pg_tre: pending list ends before its tail at block %u",
+                        wm_tail),
+                 errhint("REINDEX the index to rebuild it.")));
 
     *watermark_tail_out   = wm_tail;
     *watermark_tail_n_out = wm_tail_n;
@@ -781,8 +801,8 @@ materialize_merged_postings(Relation index, MergeCtx *mc)
         if (existing != NULL)
         {
             sm_t *u = sm_union(existing, merged);
-            free(existing);
-            free(merged);
+            sm_free(existing);
+            sm_free(merged);
             merged = u;
         }
 
@@ -802,7 +822,7 @@ materialize_merged_postings(Relation index, MergeCtx *mc)
         /* Copy the serialized data to a palloc'd buffer. */
         out_buf = MemoryContextAlloc(mc->mcxt, sz);
         memcpy(out_buf, sm_get_data(fresh), sz);
-        free(fresh);
+        sm_free(fresh);
 
         /* Decide inline vs on-disk leaf. */
         if (sz <= PG_TRE_INLINE_POSTING_MAX)
@@ -853,7 +873,7 @@ materialize_merged_postings(Relation index, MergeCtx *mc)
             pfree(out_buf);
         }
 
-        free(merged);
+        sm_free(merged);
     }
 }
 
@@ -1728,7 +1748,7 @@ collapse_fold_run(Relation index, BlockNumber root_upper,
             me->tids[me->n_tids++] = idx;
         }
         }
-        free(sm);
+        sm_free(sm);
     }
 }
 

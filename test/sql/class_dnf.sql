@@ -61,5 +61,21 @@ FROM (VALUES
   ('aa[bc]c[b-d]'), ('a[bc]c'), ('[ab][cd][ef]'), ('x[0-9]z'),
   ('ab.[cd]e'), ('[a-z][a-z][a-z][a-z]'), ('abc[de]f')) v(p);
 
+-- Every row with either alternative deleted and vacuumed away: the union of
+-- two emptied postings is empty, not an error.
+CREATE TABLE cdt_gone (id int, s text);
+INSERT INTO cdt_gone
+SELECT g, (ARRAY['xabcx ', 'xabdx ', 'other '])[1 + g % 3] || g
+  FROM generate_series(1, 60000) g;
+SET client_min_messages = warning;
+CREATE INDEX ON cdt_gone USING tre (s);
+RESET client_min_messages;
+DELETE FROM cdt_gone WHERE s LIKE 'xab%';
+VACUUM cdt_gone;
+SET enable_seqscan = off;
+SELECT count(*) AS gone FROM cdt_gone WHERE s ~ 'ab[cd]';
+RESET enable_seqscan;
+DROP TABLE cdt_gone;
+
 DROP TABLE cdt;
 DROP FUNCTION cdt_agree(text);

@@ -41,6 +41,17 @@ SET enable_indexscan = off; SET enable_bitmapscan = off;
 SELECT 'latin1 seq' AS via, array_agg(id ORDER BY id) AS k1
   FROM t WHERE s %~~ tre_pattern('café', 1);
 RESET enable_indexscan; RESET enable_bitmapscan;
+-- A short fuzzy pattern in a single-byte encoding becomes a DNF query, which
+-- must read every run, not only the base one.
+CREATE TABLE r (id int, s text);
+CREATE INDEX r_tre ON r USING tre (s);
+SET pg_tre.flush_to_run = on;
+INSERT INTO r SELECT g, 'aa vwxyz ' || md5(g::text) FROM generate_series(1, 500) g;
+VACUUM r;
+SET enable_seqscan = off;
+SELECT count(*) AS dnf_over_runs FROM r WHERE s %~~ tre_pattern('vwxyz', 1);
+RESET enable_seqscan; RESET pg_tre.flush_to_run;
+DROP TABLE r;
 -- Edits are characters: one each.
 SELECT tre_amatch_cost('cafe', 'café', 5) AS cost,
        tre_amatch_cost('naive', 'naïve', 5) AS cost2;

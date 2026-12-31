@@ -189,6 +189,73 @@ posting_payload_valid(const uint8 *p, Size n, uint64 n_tids)
     return n == 0;
 }
 
+/*
+ * Open an inline (or coalesced) posting blob as a private copy, or raise.
+ *
+ * Indexes built before 3.0.0 have a payload after the map; a dense index
+ * (4.4.0 or later) never does, so there the map must fill the blob.
+ */
+static sm_t *
+posting_open_inline_sm(PgTreTidPacking pk, const uint8 *blob, Size n)
+{
+    Size    sm_len;
+    sm_t   *sm;
+
+    posting_check_sm_len(n, "inline", InvalidBlockNumber);
+    sm_len = posting_stored_sm_len(blob, n);
+    sm = (sm_len > 0) ? posting_open_stored_sm(blob, sm_len) : NULL;
+    if (sm == NULL ||
+        (sm_len < n &&
+         (pk != PG_TRE_TID_LEGACY ||
+          !posting_payload_valid(blob + sm_len, n - sm_len,
+                                 sm_cardinality(sm)))))
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_CORRUPTED),
+                 errmsg("pg_tre: corrupt inline sparsemap in posting "
+                        "for this trigram"),
+                 errhint("REINDEX the index to rebuild it.")));
+    return sm;
+}
+
+/*
+ * Open the map of a posting leaf as a private copy, or raise.
+ *
+ * Never open the page itself: sparsemap rewrites legacy shapes (and zeroes
+ * the header of bytes it rejects) in the buffer it opens, which on a shared
+ * page would be an unlogged change.
+ */
+static sm_t *
+posting_open_leaf_sm(const PgTrePostingLeafHeader *hdr, BlockNumber blk)
+{
+    sm_t   *sm;
+
+    posting_check_sm_len(hdr->sparsemap_bytes, "leaf", blk);
+    sm = posting_open_stored_sm((const uint8 *) hdr + MAXALIGN(sizeof(*hdr)),
+                                hdr->sparsemap_bytes);
+    if (sm == NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_CORRUPTED),
+                 errmsg("pg_tre: corrupt sparsemap in posting leaf "
+                        "at block %u", blk),
+                 errhint("REINDEX the index to rebuild it.")));
+    return sm;
+}
+
+/*
+ * Union two maps and free both.  sm_union() returns NULL when both are
+ * empty, which happens in a scan that follows links into leaves VACUUM has
+ * just emptied; the caller wants the empty map then.
+ */
+static sm_t *
+posting_union_free(sm_t *a, sm_t *b)
+{
+    sm_t   *u = sm_union(a, b);
+
+    sm_free(a);
+    sm_free(b);
+    return u != NULL ? u : sm_create(64);
+}
+
 static inline bool
 posting_leaf_header_valid(const PgTrePostingLeafHeader *hdr)
 {
@@ -946,32 +1013,8 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
     /* Inline case: serve exactly once. */
     if (s->inline_data != NULL && !s->served_inline)
     {
-        /*
-         * Guard the inline posting blob.  This is the COMMON case -- most
-         * postings live inline in an upper leaf and never occupy a
-         * posting_leaf page at all -- so it is the site that matters most.
-         * Unchecked, a damaged blob would read as zero TIDs with no error.
-         * Indexes built before 3.0.0 have a payload after the map; a
-         * dense index (4.4.0 or later) never does, so there the map must
-         * fill the blob.
-         */
-        Size    sm_len;
-
-        posting_check_sm_len(s->inline_bytes, "inline", InvalidBlockNumber);
-        sm_len = posting_stored_sm_len(s->inline_data, s->inline_bytes);
-        s->smap = (sm_len > 0)
-            ? posting_open_stored_sm(s->inline_data, sm_len) : NULL;
-        if (s->smap == NULL ||
-            (sm_len < s->inline_bytes &&
-             (s->packing != PG_TRE_TID_LEGACY ||
-              !posting_payload_valid(s->inline_data + sm_len,
-                                     s->inline_bytes - sm_len,
-                                     sm_cardinality(s->smap)))))
-            ereport(ERROR,
-                    (errcode(ERRCODE_DATA_CORRUPTED),
-                     errmsg("pg_tre: corrupt inline sparsemap in posting "
-                            "for this trigram"),
-                     errhint("REINDEX the index to rebuild it.")));
+        s->smap = posting_open_inline_sm(s->packing, s->inline_data,
+                                         s->inline_bytes);
         s->served_inline = true;
         *out = s->smap;
         if (min_tid_blk) *min_tid_blk = 0;
@@ -988,7 +1031,6 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
         Page    page = BufferGetPage(buf);
         PgTrePostingLeafHeader *hdr =
             (PgTrePostingLeafHeader *) PageGetContents(page);
-        uint8  *sm_bytes = (uint8 *) hdr + MAXALIGN(sizeof(*hdr));
 
         if (!posting_leaf_header_valid(hdr))
         {
@@ -999,27 +1041,7 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
                             s->cur_blk)));
         }
 
-        if (hdr->sparsemap_bytes < PG_TRE_SM_MIN_BYTES)
-        {
-            BlockNumber bad_blk = s->cur_blk;
-
-            UnlockReleaseBuffer(buf);
-            posting_check_sm_len(hdr->sparsemap_bytes, "leaf", bad_blk);
-        }
-
-        /* A private copy, so the caller's sparsemap survives unlock. */
-        s->smap = posting_open_stored_sm(sm_bytes, hdr->sparsemap_bytes);
-        if (s->smap == NULL)
-        {
-            BlockNumber bad_blk = s->cur_blk;
-
-            UnlockReleaseBuffer(buf);
-            ereport(ERROR,
-                    (errcode(ERRCODE_DATA_CORRUPTED),
-                     errmsg("pg_tre: corrupt sparsemap in posting leaf "
-                            "at block %u", bad_blk),
-                     errhint("REINDEX the index to rebuild it.")));
-        }
+        s->smap = posting_open_leaf_sm(hdr, s->cur_blk);
         s->pinned_buf = InvalidBuffer;   /* already copied; release */
         UnlockReleaseBuffer(buf);
 
@@ -1088,23 +1110,12 @@ pg_tre_posting_materialize(Relation index, BlockNumber root,
                            const uint8 *inline_data, Size inline_bytes)
 {
     /*
-     * Return an OWNED sparsemap (allocated by sm_create()) so the
-     * caller can safely pass it to sm_union, which may need
-     * to grow via sm_set_data_size.  The earlier wrap-based
-     * implementation looked correct in isolation but caused heap
-     * corruption when the consumer grew the wrap'd map: the wrap'd
-     * struct's m_data points at a foreign buffer, so
-     * sm_set_data_size cannot in-place realloc and instead
-     * silently bumps m_capacity, after which sm_add writes
-     * past the actual buffer.  Caught by tap/concurrency.pl.
+     * The result is an OWNED sparsemap, so the caller can grow it.  NULL
+     * means a tombstoned slot, that is, no rows; damage raises an error.
      */
     if (inline_data != NULL)
-    {
-        sm_t *sm = sm_open_copy(inline_data, inline_bytes, 64);
-        if (sm == NULL)
-            return NULL;
-        return sm;
-    }
+        return posting_open_inline_sm(pg_tre_tid_packing(index),
+                                      inline_data, inline_bytes);
 
     /*
      * Coalesced entry (v8): inline_data is NULL but inline_bytes carries
@@ -1128,42 +1139,15 @@ pg_tre_posting_materialize(Relation index, BlockNumber root,
         blob = pg_tre_coalesced_resolve_slot(index, root, slot,
                                              PG_TRE_COALESCED_HASH_ANY,
                                              &blob_len);
-        if (blob == NULL || blob_len == 0)
+        if (blob == NULL)
             return NULL;
-        sm = sm_open_copy(blob, blob_len, 64);
+        sm = posting_open_inline_sm(pg_tre_tid_packing(index), blob, blob_len);
         pfree(blob);
         return sm;
     }
 
     if (BlockNumberIsValid(root))
     {
-        Buffer  buf = pg_tre_read(index, root, PG_TRE_PAGE_POSTING_L,
-                                  BUFFER_LOCK_SHARE);
-        Page    page = BufferGetPage(buf);
-        PgTrePostingLeafHeader *hdr =
-            (PgTrePostingLeafHeader *) PageGetContents(page);
-        uint8  *sm_bytes = (uint8 *) hdr + MAXALIGN(sizeof(*hdr));
-        Size    bytes;
-        sm_t *sm;
-
-        if (!posting_leaf_header_valid(hdr))
-        {
-            UnlockReleaseBuffer(buf);
-            ereport(ERROR,
-                    (errcode(ERRCODE_DATA_CORRUPTED),
-                     errmsg("pg_tre: corrupt posting leaf at block %u",
-                            root)));
-        }
-
-        bytes = hdr->sparsemap_bytes;
-        sm = sm_open_copy(sm_bytes, bytes, 64);
-
-        if (sm == NULL)
-        {
-            UnlockReleaseBuffer(buf);
-            return NULL;
-        }
-
         /*
          * Phase 4.2: traverse the right-link chain and union all leaves.
          *
@@ -1174,112 +1158,52 @@ pg_tre_posting_materialize(Relation index, BlockNumber root,
          * for the hot trigrams of a big table, which have thousands of
          * leaves.  This is O(N log L).
          */
-        {
-            sm_t   *slots[64];
-            int     nslots = 0;
-            int     i;
-            BlockNumber next_blk = hdr->right_link;
+        sm_t       *slots[64];
+        int         nslots = 0;
+        int         i;
+        BlockNumber blk = root;
+        sm_t       *sm = NULL;
 
-            memset(slots, 0, sizeof(slots));
+        memset(slots, 0, sizeof(slots));
+        while (BlockNumberIsValid(blk))
+        {
+            Buffer  buf;
+            PgTrePostingLeafHeader *hdr;
+
+            CHECK_FOR_INTERRUPTS();
+            buf = pg_tre_read(index, blk, PG_TRE_PAGE_POSTING_L,
+                              BUFFER_LOCK_SHARE);
+            hdr = (PgTrePostingLeafHeader *)
+                PageGetContents(BufferGetPage(buf));
+            if (!posting_leaf_header_valid(hdr))
+                ereport(ERROR,
+                        (errcode(ERRCODE_DATA_CORRUPTED),
+                         errmsg("pg_tre: corrupt posting leaf at block %u",
+                                blk)));
+            sm = posting_open_leaf_sm(hdr, blk);
+            blk = hdr->right_link;
             UnlockReleaseBuffer(buf);
 
-#define MERGE_FAIL() \
-            do { \
-                for (i = 0; i < nslots; i++) \
-                    if (slots[i] != NULL) sm_free(slots[i]); \
-                if (sm != NULL) sm_free(sm); \
-            } while (0)
-
-            for (;;)
+            /* carry `sm` (one leaf, or a merged run of them) upward */
+            for (i = 0; i < 64 && slots[i] != NULL; i++)
             {
-                /* carry `sm` (one leaf, or a merged run of them) upward */
-                for (i = 0; i < 64 && slots[i] != NULL; i++)
-                {
-                    sm_t   *merged = sm_union(slots[i], sm);
-
-                    sm_free(slots[i]);
-                    slots[i] = NULL;
-                    sm_free(sm);
-                    sm = merged;
-                    if (sm == NULL)
-                    {
-                        MERGE_FAIL();
-                        return NULL;
-                    }
-                }
-                if (i == 64)
-                {
-                    MERGE_FAIL();
-                    ereport(ERROR,
-                            (errcode(ERRCODE_DATA_CORRUPTED),
-                             errmsg("pg_tre: posting chain from block %u is too long",
-                                    root)));
-                }
-                slots[i] = sm;
-                sm = NULL;
-                if (i + 1 > nslots)
-                    nslots = i + 1;
-
-                if (!BlockNumberIsValid(next_blk))
-                    break;
-
-                CHECK_FOR_INTERRUPTS();
-                {
-                    Buffer next_buf = pg_tre_read(index, next_blk,
-                                                  PG_TRE_PAGE_POSTING_L,
-                                                  BUFFER_LOCK_SHARE);
-                    Page next_page = BufferGetPage(next_buf);
-                    PgTrePostingLeafHeader *next_hdr =
-                        (PgTrePostingLeafHeader *) PageGetContents(next_page);
-                    uint8 *next_sm_bytes = (uint8 *) next_hdr +
-                        MAXALIGN(sizeof(*next_hdr));
-
-                    if (!posting_leaf_header_valid(next_hdr))
-                    {
-                        UnlockReleaseBuffer(next_buf);
-                        MERGE_FAIL();
-                        ereport(ERROR,
-                                (errcode(ERRCODE_DATA_CORRUPTED),
-                                 errmsg("pg_tre: corrupt posting leaf at block %u",
-                                        next_blk)));
-                    }
-                    sm = sm_open_copy(next_sm_bytes, next_hdr->sparsemap_bytes, 64);
-                    next_blk = next_hdr->right_link;
-                    UnlockReleaseBuffer(next_buf);
-                    if (sm == NULL)
-                    {
-                        MERGE_FAIL();
-                        return NULL;
-                    }
-                }
-            }
-
-            /* fold the occupied slots, smallest first */
-            for (i = 0; i < nslots; i++)
-            {
-                if (slots[i] == NULL)
-                    continue;
-                if (sm == NULL)
-                    sm = slots[i];
-                else
-                {
-                    sm_t   *merged = sm_union(slots[i], sm);
-
-                    sm_free(slots[i]);
-                    sm_free(sm);
-                    sm = merged;
-                    if (sm == NULL)
-                    {
-                        slots[i] = NULL;
-                        MERGE_FAIL();
-                        return NULL;
-                    }
-                }
+                sm = posting_union_free(slots[i], sm);
                 slots[i] = NULL;
             }
-#undef MERGE_FAIL
+            if (i == 64)
+                ereport(ERROR,
+                        (errcode(ERRCODE_DATA_CORRUPTED),
+                         errmsg("pg_tre: posting chain from block %u is too long",
+                                root)));
+            slots[i] = sm;
+            nslots = Max(nslots, i + 1);
         }
 
+        /* fold the occupied slots, smallest first */
+        sm = NULL;
+        for (i = 0; i < nslots; i++)
+            if (slots[i] != NULL)
+                sm = (sm == NULL) ? slots[i] : posting_union_free(slots[i], sm);
         return sm;
     }
 
@@ -1774,10 +1698,8 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
     const PgTreTidPacking pk = pg_tre_tid_packing(index);
     Page    page;
     PgTrePostingLeafHeader *hdr;
-    uint8  *sm_bytes;
     sm_t *smap;
     Size    bloom_bytes = (PG_TRE_BLOOM_TUPLE_BITS + 7) / 8;
-    Size    smap_size;
 
     /* surviving state */
     uint64 *keep_tids = NULL;
@@ -1808,9 +1730,6 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
                 (errcode(ERRCODE_DATA_CORRUPTED),
                  errmsg("pg_tre: corrupt posting leaf at block %u", blkno)));
 
-    sm_bytes = (uint8 *) hdr + MAXALIGN(sizeof(*hdr));
-    smap_size = hdr->sparsemap_bytes;
-
     has_payload = (hdr->payload_bytes > 0 && hdr->payload_offset != 0);
     if (has_payload)
     {
@@ -1826,22 +1745,7 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
      * ascending order.  Payload entries are stored in this same rank
      * order, so we walk both in lockstep.
      */
-    posting_check_sm_len(smap_size, "leaf", blkno);
-
-    /*
-     * Open a copy, never the page itself: sparsemap rewrites legacy shapes
-     * (and zeroes the header of bytes it rejects) in the buffer it opens,
-     * which on the shared page would be an unlogged change.  A corrupt map
-     * must fail loudly; repacking it as though it held no TIDs would turn a
-     * corrupt page into permanent silent data loss.
-     */
-    smap = posting_open_stored_sm(sm_bytes, smap_size);
-    if (smap == NULL)
-        ereport(ERROR,
-                (errcode(ERRCODE_DATA_CORRUPTED),
-                 errmsg("pg_tre: corrupt sparsemap in posting leaf "
-                        "at block %u during vacuum", blkno),
-                 errhint("REINDEX the index to rebuild it.")));
+    smap = posting_open_leaf_sm(hdr, blkno);
 
     member = SM_IDX_MAX;
     {

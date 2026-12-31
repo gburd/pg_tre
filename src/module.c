@@ -30,6 +30,7 @@
 #include "pg_tre/amapi.h"
 #include "pg_tre/tre_match.h"
 #include "pg_tre/pattern_cache.h"
+#include "pg_tre/sparsemap.h"
 #include "pg_tre/utf8.h"
 
 PG_MODULE_MAGIC;
@@ -942,9 +943,47 @@ pg_tre_ctype_ops(pg_tre_ctype_ops_t *ops)
 
 void _PG_init(void);
 
+/*
+ * Allocator hooks for sparsemap: maps live in CurrentMemoryContext.
+ *
+ * An allocation failure raises an error here instead of reaching the library
+ * as NULL.  That matters because sm_union() and sm_intersection() also return
+ * NULL for an empty result: with these hooks NULL means empty and nothing
+ * else.  An error or a query cancel frees a map with its context.
+ */
+static void *
+pg_tre_sm_malloc(size_t n)
+{
+    return MemoryContextAllocExtended(CurrentMemoryContext, n,
+                                      MCXT_ALLOC_HUGE);
+}
+
+static void *
+pg_tre_sm_realloc(void *p, size_t n)
+{
+    return p == NULL ? pg_tre_sm_malloc(n) : repalloc_huge(p, n);
+}
+
+static void
+pg_tre_sm_free(void *p)
+{
+    if (p != NULL)
+        pfree(p);
+}
+
 void
 _PG_init(void)
 {
+    /*
+     * Must precede every sparsemap call: a map is freed by the allocator
+     * that made it.
+     */
+    sm_set_allocator((sm_allocator_t) {
+        .malloc = pg_tre_sm_malloc,
+        .realloc = pg_tre_sm_realloc,
+        .free = pg_tre_sm_free
+    });
+
     pg_tre_init_guc();
 
     /*

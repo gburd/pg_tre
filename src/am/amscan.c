@@ -472,8 +472,6 @@ overlay_lookup(const PendingOverlay *ov, uint64 h)
         qsort(e->tids_arr, e->tids_n, sizeof(uint64), overlay_uint64_cmp);
 
         sm = sm_create(16384);  /* Start with larger capacity to reduce grows */
-        if (sm == NULL)
-            return NULL;
 
         for (k = 0; k < e->tids_n; k++)
         {
@@ -490,10 +488,7 @@ overlay_lookup(const PendingOverlay *ov, uint64 h)
              */
             rc = sm_add_grow(&sm, packed);
             if (rc == SM_IDX_MAX)
-            {
-                sm_free(sm);
-                return NULL;
-            }
+                elog(ERROR, "pg_tre: could not add a pending TID to a sparsemap");
         }
         e->tids = sm;
         return sm;
@@ -508,7 +503,7 @@ overlay_free(PendingOverlay *ov)
     for (i = 0; i < ov->n; i++)
     {
         if (ov->entries[i].tids)
-            free(ov->entries[i].tids);
+            sm_free(ov->entries[i].tids);
         ov->entries[i].tids = NULL;
         /* tids_arr is palloc'd in ov->mcxt and freed when context resets. */
     }
@@ -597,7 +592,7 @@ crack_cache_destroy(CrackCache *cc)
         return;
     for (i = 0; i < cc->cap; i++)
         if (cc->slots[i].used && cc->slots[i].runs_sm != NULL)
-            free(cc->slots[i].runs_sm);
+            sm_free(cc->slots[i].runs_sm);
     /* slots themselves are palloc'd in the scan context. */
     cc->slots = NULL;
     cc->cap = 0;
@@ -621,9 +616,37 @@ crack_cache_slot(CrackCache *cc, uint64 hash)
 }
 
 /*
+ * AND of two maps, freeing both.  NULL is the empty map, here and in every
+ * function below: sparsemap's allocator raises on failure.
+ */
+static sm_t *
+intersect_free(sm_t *a, sm_t *b)
+{
+    sm_t   *m = sm_intersection(a, b);
+
+    sm_free(a);
+    sm_free(b);
+    return m;
+}
+
+/* OR of two maps, either of which may be NULL (empty), freeing both. */
+static sm_t *
+union_free(sm_t *a, sm_t *b)
+{
+    sm_t   *u;
+
+    if (a == NULL || b == NULL)
+        return a != NULL ? a : b;
+    u = sm_union(a, b);
+    sm_free(a);
+    sm_free(b);
+    return u;
+}
+
+/*
  * Resolve one trigram's union across ALL live runs.
  *
- * Returns a fresh malloc'd sparsemap the caller owns (or NULL if no
+ * Returns a fresh sparsemap the caller owns (or NULL if no
  * run holds the trigram).  When the crack cache is enabled it
  * materializes the union once per trigram per scan and returns a copy
  * on subsequent touches; otherwise it does the run iteration every
@@ -645,14 +668,7 @@ resolve_trigram_runs(Relation index, uint64 h, CrackCache *cc)
             /* Cache hit. */
             if (!slot->present || slot->runs_sm == NULL)
                 return NULL;            /* known: no run holds this trigram */
-            {
-                sm_t *hit = sm_copy(slot->runs_sm);
-                if (hit != NULL)
-                    return hit;
-                /* Copy OOM: fall through and recompute from the runs
-                 * rather than returning NULL and dropping candidates. */
-                slot = NULL;
-            }
+            return sm_copy(slot->runs_sm);
         }
     }
 
@@ -673,57 +689,18 @@ resolve_trigram_runs(Relation index, uint64 h, CrackCache *cc)
                                             ref.inline_data,
                                             ref.inline_bytes);
         pg_tre_upper_release(&ref);
-        if (run_sm == NULL)
-            continue;
-
-        if (sm == NULL)
-        {
-            sm = run_sm;
-        }
-        else
-        {
-            sm_t *u = sm_union(sm, run_sm);
-            free(sm);
-            free(run_sm);
-            sm = u;
-        }
+        sm = union_free(sm, run_sm);
     }
     pg_tre_run_catalog_close(it);
 
+    /* Cache a copy; the caller owns, and frees, the original. */
     if (slot != NULL)
     {
-        /*
-         * Populate the cache; store a copy so we can hand the caller
-         * the original (avoids an extra copy on the first touch).  If
-         * the copy fails (OOM) or there were no postings, leave the
-         * slot occupied with runs_sm = NULL and present reflecting
-         * reality -- a later hit recomputes only when present is true
-         * but runs_sm is NULL would drop candidates, so we must NOT
-         * mark present=true without a valid copy.  When the copy fails
-         * for a non-empty union, leave the slot UNused so the next
-         * touch recomputes correctly (correctness over the cache win).
-         */
-        if (sm == NULL)
-        {
-            slot->used = true;
-            slot->hash = h;
-            slot->present = false;
-            slot->runs_sm = NULL;
-            cc->n++;
-        }
-        else
-        {
-            sm_t *cached = sm_copy(sm);
-            if (cached != NULL)
-            {
-                slot->used = true;
-                slot->hash = h;
-                slot->present = true;
-                slot->runs_sm = cached;
-                cc->n++;
-            }
-            /* else: leave slot unused; next touch recomputes. */
-        }
+        slot->used = true;
+        slot->hash = h;
+        slot->present = (sm != NULL);
+        slot->runs_sm = (sm != NULL) ? sm_copy(sm) : NULL;
+        cc->n++;
     }
     return sm;
 }
@@ -734,8 +711,7 @@ resolve_trigram_runs(Relation index, uint64 h, CrackCache *cc)
  */
 static sm_t *
 resolve_conjunct_with_overlay(Relation index, const TrigramConjunct *conj,
-                              MemoryContext cxt, const PendingOverlay *ov,
-                              CrackCache *cc)
+                              const PendingOverlay *ov, CrackCache *cc)
 {
     sm_t *accum = NULL;
     int i;
@@ -761,105 +737,33 @@ resolve_conjunct_with_overlay(Relation index, const TrigramConjunct *conj,
          */
         sm = resolve_trigram_runs(index, h, cc);
 
-        pend = overlay_lookup(ov, h);
+        pend = overlay_lookup(ov, h);   /* stays owned by the overlay */
         if (pend != NULL)
-        {
-            if (sm == NULL)
-            {
-                sm = sm_copy(pend);
-            }
-            else
-            {
-                sm_t *u = sm_union(sm, pend);
-                free(sm);
-                sm = u;
-            }
-        }
+            sm = union_free(sm, sm_copy(pend));
 
-        if (sm == NULL)
-            continue;   /* neither index nor pending has this trigram */
-
-        if (accum == NULL)
-        {
-            accum = sm;
-        }
-        else
-        {
-            sm_t *merged = sm_union(accum, sm);
-            free(accum);
-            free(sm);
-            accum = merged;
-        }
+        accum = union_free(accum, sm);
     }
 
-    (void) cxt;
     return accum;
 }
 
 /*
- * Scanner callback: reserved for a future fast-path using sm_scan
- * (which emits 64-bit vectors).  Phase 3 walks set bits via
- * sm_contains instead.
- */
-#if 0
-typedef struct ScanCbCtx
-{
-    TIDBitmap   *tbm;
-    int64        count;
-} ScanCbCtx;
-
-static void
-sm_scan_cb(uint64 vec[], size_t n, void *aux)
-{
-    (void) vec;
-    (void) n;
-    (void) aux;
-}
-#endif
-
-/*
  * Compute the candidate-TID sparsemap for the current scan.
  *
- * Caller must have st->scan_cxt as the current memory context.  The
- * returned sparsemap is malloc'd (not palloc'd); caller frees it via
- * free().  Returns NULL when the result is empty OR when the query is
+ * Caller must have st->scan_cxt as the current memory context, which owns
+ * the result and everything built on the way, so an error or a cancel leaks
+ * nothing.  Returns NULL when the result is empty OR when the query is
  * always_true (in the latter case *out_always_true is set).
  */
 static sm_t *
 tre_compute_candidate_sm(IndexScanDesc scan, TreScanState *st,
                          bool *out_always_true)
 {
-    /*
-     * Everything the PG_CATCH below reads must be a volatile OBJECT (C11
-     * 7.13.2.1: a non-volatile automatic modified between setjmp and
-     * longjmp is indeterminate after the jump).  Note the placement:
-     * `sm_t *volatile p` is a volatile pointer; `volatile sm_t *p` is a
-     * pointer to volatile data and does NOT protect p itself.
-     *
-     * The overlay and crack cache are structs that are filled in after
-     * sigsetjmp, so they live in palloc'd storage and only the (constant)
-     * pointers to them are locals.  4.2.x kept `PendingOverlay ov` on the
-     * stack; clang -O2 then called overlay_free() from the catch block with
-     * stale argument registers (the sigjmp_buf address), and free()d a
-     * saved register: "free(): invalid pointer" on any ERROR raised during
-     * a pending-list scan, e.g. statement_timeout or a query cancel.
-     */
-    sm_t *volatile result = NULL;
-    /*
-     * Maps owned transiently during the build.  Tracked so the PG_CATCH
-     * below can free them if any ereport-capable call
-     * (pg_tre_posting_materialize, sm_intersection/sm_union/sm_copy,
-     * sm_add) longjmps out mid-build -- otherwise these malloc-backed
-     * maps leak (H3).
-     */
-    sm_t *volatile inflight = NULL;   /* transient sm being merged */
-    sm_t *volatile piece_acc = NULL;  /* PIECES: the current piece's AND */
-    PendingOverlay *ov;               /* set once, before PG_TRY */
-    CrackCache    *crack;             /* set once, before PG_TRY */
-    volatile bool  overlay_built = false;
-    volatile bool  crack_built = false;
-    volatile bool  short_circuit = false;   /* CNF proved empty: result == NULL */
-    int           i;
+    Relation        index = scan->indexRelation;
+    sm_t           *result = NULL;
+    PendingOverlay  ov;
+    CrackCache      crack;
+    int             i;
 
     *out_always_true = false;
 
@@ -869,238 +773,62 @@ tre_compute_candidate_sm(IndexScanDesc scan, TreScanState *st,
         return NULL;
     }
 
-    /* In the caller's scan context; reset with it on error. */
-    ov = palloc0(sizeof(PendingOverlay));
-    crack = palloc0(sizeof(CrackCache));
-
-    PG_TRY();
-    {
     /*
-     * Build the pending-list overlay once.  If the index has no
-     * pending entries, this is a single metapage read and returns
-     * immediately.
+     * Build the pending-list overlay once.  If the index has no pending
+     * entries, this is a single metapage read and returns immediately.
      */
+    overlay_build(&ov, index, &st->q, st->scan_cxt);
+
+    /*
+     * Phase B1.5: per-scan crack cache.  No-op (cap 0) unless
+     * pg_tre.crack_on_read is on.  Memoizes each trigram's
+     * union-across-runs so a trigram touched K times in this scan
+     * iterates the runs once, not K times.
+     */
+    crack_cache_init(&crack, &st->q, st->scan_cxt);
+
+    for (i = 0; i < st->q.n; i++)
     {
-        overlay_build(ov, scan->indexRelation, &st->q, st->scan_cxt);
-        overlay_built = true;
+        const TrigramConjunct *conj = &st->q.conjuncts[i];
+        sm_t   *sm = NULL;
 
-        /*
-         * Phase B1.5: per-scan crack cache.  No-op (cap 0) unless
-         * pg_tre.crack_on_read is on.  Memoizes each trigram's
-         * union-across-runs so a trigram touched K times in this scan
-         * iterates the runs once, not K times.
-         */
-        crack_cache_init(crack, &st->q, st->scan_cxt);
-        crack_built = true;
+        CHECK_FOR_INTERRUPTS();
 
-        if (st->q.mode == TRIGRAM_QUERY_CNF)
-        {
-            /* CNF: AND across conjuncts. */
-            for (i = 0; i < st->q.n; i++)
-            {
-                sm_t *sm;
-                CHECK_FOR_INTERRUPTS();
-                sm = resolve_conjunct_with_overlay(
-                                      scan->indexRelation,
-                                      &st->q.conjuncts[i],
-                                      st->scan_cxt, ov, crack);
-                if (sm == NULL)
-                {
-                    if (result != NULL) { free(result); result = NULL; }
-                    overlay_free(ov);
-                    overlay_built = false;
-                    short_circuit = true;
-                    break;
-                }
-
-                if (result == NULL)
-                {
-                    result = sm;
-                }
-                else
-                {
-                    sm_t *merged;
-                    inflight = sm;
-                    merged = sm_intersection(result, sm);
-                    free(result);
-                    result = NULL;
-                    free(sm);
-                    inflight = NULL;
-                    result = merged;
-                    if (result == NULL ||
-                        (sm_get_size(result) != 0 &&
-                         sm_cardinality(result) == 0))
-                    {
-                        if (result) { free(result); result = NULL; }
-                        overlay_free(ov);
-                        overlay_built = false;
-                        short_circuit = true;
-                        break;
-                    }
-                }
-            }
-        }
-        else if (st->q.mode == TRIGRAM_QUERY_PIECES)
+        if (st->q.mode == TRIGRAM_QUERY_PIECES)
         {
             /*
-             * Exact pieces: a candidate holds every trigram of at least
-             * one piece.  OR across pieces of the AND within each.
+             * Exact pieces: a candidate holds every trigram of at least one
+             * piece.  OR across pieces of the AND within each.
              */
-            for (i = 0; i < st->q.n; i++)
+            for (int j = 0; j < conj->n; j++)
             {
-                const TrigramConjunct *piece = &st->q.conjuncts[i];
-                int     j;
+                TrigramConjunct one = {.n = 1, .alts = &conj->alts[j]};
+                sm_t   *alt = resolve_conjunct_with_overlay(index, &one, &ov,
+                                                            &crack);
 
-                CHECK_FOR_INTERRUPTS();
-                piece_acc = NULL;
-                for (j = 0; j < piece->n; j++)
-                {
-                    TrigramConjunct one;
-                    sm_t   *m;
-
-                    one.n = 1;
-                    one.alts = &piece->alts[j];
-                    inflight = resolve_conjunct_with_overlay(scan->indexRelation,
-                                                             &one, st->scan_cxt,
-                                                             ov, crack);
-                    if (inflight == NULL)
-                    {
-                        /* a trigram absent: this piece matches nothing */
-                        if (piece_acc != NULL) { free(piece_acc); piece_acc = NULL; }
-                        break;
-                    }
-                    if (piece_acc == NULL)
-                    {
-                        piece_acc = inflight;
-                        inflight = NULL;
-                        continue;
-                    }
-                    m = sm_intersection(piece_acc, inflight);
-                    free(piece_acc);
-                    piece_acc = NULL;
-                    free(inflight);
-                    inflight = NULL;
-                    if (m == NULL)
-                        break;
-                    piece_acc = m;
-                }
-                if (piece_acc == NULL)
-                    continue;
-                if (result == NULL)
-                    result = piece_acc;
-                else
-                {
-                    /* both non-empty, so NULL can only mean out of memory */
-                    sm_t   *u = sm_union(result, piece_acc);
-
-                    if (u == NULL)
-                        ereport(ERROR,
-                                (errcode(ERRCODE_OUT_OF_MEMORY),
-                                 errmsg("out of memory")));
-                    free(result);
-                    result = u;
-                    free(piece_acc);
-                }
-                piece_acc = NULL;
+                sm = (j == 0) ? alt : intersect_free(sm, alt);
+                if (sm == NULL)
+                    break;
             }
+            result = union_free(result, sm);
+            continue;
         }
-        else  /* TRIGRAM_QUERY_DNF */
+
+        sm = resolve_conjunct_with_overlay(index, conj, &ov, &crack);
+
+        if (st->q.mode == TRIGRAM_QUERY_DNF)
+            result = union_free(result, sm);
+        else
         {
-            for (i = 0; i < st->q.n; i++)
-            {
-                const TrigramConjunct *tile = &st->q.conjuncts[i];
-                int j;
-
-                CHECK_FOR_INTERRUPTS();
-                for (j = 0; j < tile->n; j++)
-                {
-                    PgTreUpperRef ref;
-                    sm_t *sm = NULL;
-                    sm_t *pend;
-
-                    if (pg_tre_upper_lookup(scan->indexRelation,
-                                           tile->alts[j].trigram_hash, &ref))
-                    {
-                        sm = pg_tre_posting_materialize(scan->indexRelation,
-                                                       ref.root,
-                                                       ref.inline_data,
-                                                       ref.inline_bytes);
-                        pg_tre_upper_release(&ref);
-                    }
-                    inflight = sm;
-
-                    pend = overlay_lookup(ov, tile->alts[j].trigram_hash);
-                    if (pend != NULL)
-                    {
-                        if (sm == NULL)
-                            sm = sm_copy(pend);
-                        else
-                        {
-                            sm_t *u = sm_union(sm, pend);
-                            free(sm);
-                            sm = u;
-                        }
-                        inflight = sm;
-                    }
-
-                    if (sm == NULL)
-                    {
-                        inflight = NULL;
-                        continue;
-                    }
-
-                    if (result == NULL)
-                    {
-                        result = sm;
-                        inflight = NULL;
-                    }
-                    else
-                    {
-                        sm_t *merged = sm_union(result, sm);
-                        free(result);
-                        result = NULL;
-                        free(sm);
-                        inflight = NULL;
-                        result = merged;
-                    }
-                }
-            }
-        }
-
-        if (!short_circuit)
-        {
-            overlay_free(ov);
-            overlay_built = false;
+            /* CNF: AND across conjuncts. */
+            result = (i == 0) ? sm : intersect_free(result, sm);
+            if (result == NULL)
+                break;
         }
     }
 
-
-    crack_cache_destroy(crack);
-    crack_built = false;
-    }
-    PG_CATCH();
-    {
-        /*
-         * H3: a longjmp out of any ereport-capable call above skips the
-         * manual frees.  Release every malloc-backed map we still own,
-         * plus the overlay, then re-throw.
-         */
-        if (inflight != NULL)
-            free(inflight);
-        if (piece_acc != NULL)
-            free(piece_acc);
-        if (result != NULL)
-            free(result);
-        if (overlay_built)
-            overlay_free(ov);
-        if (crack_built)
-            crack_cache_destroy(crack);
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-
-    pfree(ov);
-    pfree(crack);
+    overlay_free(&ov);
+    crack_cache_destroy(&crack);
     return result;
 }
 
@@ -1309,7 +1037,7 @@ pg_tre_amgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
             pfree(tids);
         }
 
-        free(result);
+        sm_free(result);
     }
 
     MemoryContextSwitchTo(old);
@@ -1700,7 +1428,7 @@ knn_build(IndexScanDesc scan, TreScanState *st)
          */
         if (result != NULL)
         {
-            free(result);
+            sm_free(result);
             result = NULL;
         }
     }
@@ -1709,7 +1437,7 @@ knn_build(IndexScanDesc scan, TreScanState *st)
         if (deadline_armed)
             pg_tre_disarm_match_deadline();
         if (result != NULL)
-            free(result);
+            sm_free(result);
         if (compiled != NULL)
             tre_cache_release(compiled);
     }
