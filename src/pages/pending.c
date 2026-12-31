@@ -1944,6 +1944,17 @@ pg_tre_hanoi_merge(Relation index)
         int           per_level[64];
         int           lv;
 
+        /*
+         * The rewrite below installs a one-page catalog.  INSERTs can flush
+         * more runs than that between two VACUUMs; fold them all instead,
+         * because a run left out of the rewrite is lost.
+         */
+        if (pg_tre_run_count(index) > PG_TRE_MAX_CATALOG_RUNS)
+        {
+            (void) pg_tre_collapse_runs(index);
+            return passes + 1;
+        }
+
         memset(per_level, 0, sizeof(per_level));
 
         /* Collect the catalog runs (skip the implicit base, run_id 0). */
@@ -1953,7 +1964,7 @@ pg_tre_hanoi_merge(Relation index)
             if (run.run_id == 0)
                 continue;           /* base run is not catalog-merged */
             if (n_runs >= PG_TRE_MAX_CATALOG_RUNS)
-                break;
+                elog(ERROR, "pg_tre: more catalog runs than the merge can hold");
             runs[n_runs++] = run;
             lv = (run.level >= 1 && run.level < 64) ? (int) run.level : 1;
             per_level[lv]++;

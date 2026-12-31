@@ -47,3 +47,52 @@ SET pg_tre.flush_to_run = off;
 SET
 DROP TABLE ftr_t;
 DROP TABLE
+-- More runs than one catalog page holds (127), flushed by INSERTs that go
+-- over pending_list_limit: the VACUUM that merges them must keep every one.
+CREATE TABLE ftr_many (id int, s text);
+CREATE TABLE
+SET client_min_messages = warning;
+SET
+CREATE INDEX ftr_many_idx ON ftr_many USING tre (s);
+CREATE INDEX
+RESET client_min_messages;
+RESET
+SET pg_tre.flush_to_run = on;
+SET
+SET pg_tre.pending_list_limit = 64;
+SET
+DO $$ BEGIN
+  FOR i IN 1..140 LOOP
+    INSERT INTO ftr_many
+    SELECT i * 1000 + g, 'needle ' || md5((i * 1000 + g)::text)
+      FROM generate_series(1, 150) g;
+  END LOOP;
+END $$;
+DO
+SELECT count(*) > 127 AS over_one_page
+  FROM tre_run_catalog_status('ftr_many_idx');
+ over_one_page 
+---------------
+ t
+(1 row)
+
+SET enable_seqscan = off;
+SET
+SELECT count(*) AS before_vacuum FROM ftr_many WHERE s ~ 'needle';
+ before_vacuum 
+---------------
+         21000
+(1 row)
+
+VACUUM ftr_many;
+VACUUM
+SELECT count(*) AS after_vacuum FROM ftr_many WHERE s ~ 'needle';
+ after_vacuum 
+--------------
+        21000
+(1 row)
+
+RESET ALL;
+RESET
+DROP TABLE ftr_many;
+DROP TABLE
