@@ -44,6 +44,9 @@ lost rows to one of the two merge bugs marked below.
 - **A back-reference in a fuzzy pattern matched nothing**, silently.  TRE
   does not support that, so it is an error now.  With `max_cost` 0
   back-references work as before.
+- **The false "corrupt inline sparsemap" error that 4.6.8 fixed** still
+  appeared on indexes built by 1.6.0 through 2.x with a non-default
+  `pg_tre.bloom_tuple_bits`.
 - `s ~ 'ab[cd]'` failed with "out of memory" after every matching row had
   been deleted and vacuumed.
 - `pg_tre_upgrade_index()` failed on indexes built by 3.2.0 through 4.3.1.
