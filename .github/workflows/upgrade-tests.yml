@@ -12,7 +12,8 @@ on:
       - 'sql/**'
       - 'pg_tre.control'
       - 'include/pg_tre/page.h'
-      - 'include/pg_tre/xlog.h'
+      - 'src/pages/**'
+      - 'src/util/**'
       - '.github/workflows/upgrade-tests.yml'
   schedule:
     # Weekly on Sundays at 02:00 UTC.
@@ -198,6 +199,17 @@ jobs:
               AND NOT EXISTS (SELECT id FROM seq_ids
                               EXCEPT SELECT id FROM idx_ids)
                   AS row_sets_agree;
+          -- Upgrade the old index in place, before REINDEX replaces it.
+          SELECT pg_tre_upgrade_index('t_idx');
+          SET enable_seqscan = off;
+          SET enable_indexscan = on;
+          SET enable_bitmapscan = on;
+          SELECT count(*) = 5 AS upgraded_rare_agrees FROM t WHERE body ~ 'zyxwvut';
+          CREATE TEMP TABLE upg_ids AS
+              SELECT id FROM t WHERE body %~~ tre_pattern('the', 0);
+          SELECT NOT EXISTS (SELECT id FROM upg_ids EXCEPT SELECT id FROM seq_ids)
+             AND NOT EXISTS (SELECT id FROM seq_ids EXCEPT SELECT id FROM upg_ids)
+                 AS upgraded_agrees;
           -- 4.4.0+: an index built before 4.4.0 keeps the legacy TID
           -- packing; REINDEX rebuilds it dense, with the same answers.
           SELECT pg_tre_index_tid_packing('t_idx') AS packing_before;
@@ -205,9 +217,6 @@ jobs:
           REINDEX INDEX t_idx;
           RESET client_min_messages;
           SELECT pg_tre_index_tid_packing('t_idx') AS packing_after;
-          SET enable_seqscan = off;
-          SET enable_indexscan = on;
-          SET enable_bitmapscan = on;
           CREATE TEMP TABLE idx2_ids AS
               SELECT id FROM t WHERE body %~~ tre_pattern('the', 0);
           SELECT NOT EXISTS (SELECT id FROM idx2_ids EXCEPT SELECT id FROM seq_ids)
