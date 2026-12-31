@@ -91,9 +91,9 @@ posting_check_sm_len(Size n, const char *what, BlockNumber blk)
  * Open a stored sparsemap as a private, library-owned copy.  Returns NULL
  * when the bytes are not a valid map; the caller reports the corruption.
  *
- * sparsemap 5.10.0 rewrites shapes older releases wrote (pg_tre <= 3.2.1
- * vendored them) into the current form on load, which can shrink the
- * stream: so sm_get_size() may legitimately differ from the stored length.
+ * sparsemap 5.10.0 rewrites shapes its releases up to 5.2.0 could write
+ * (pg_tre <= 3.2.1 vendored them) into the current form on load, which can
+ * shrink the stream: so sm_get_size() may differ from the stored length.
  * A size mismatch over a byte-identical prefix means no rewrite happened,
  * so the stored length runs past the map (or its chunk count was lowered):
  * corrupt.  A truncated or inflated stream already fails sm_open_copy(),
@@ -159,6 +159,34 @@ posting_stored_sm_len(const uint8 *blob, Size n)
             lo = mid + 1;
     }
     return lo * 8;
+}
+
+/*
+ * Do the n bytes at p parse as exactly n_tids pre-3.0 payload entries?
+ * Each entry is a uint16 position count, that many uint32 positions, and
+ * the per-tuple bloom.  This is what tells an old payload-bearing inline
+ * blob from a damaged one whose map ends early.
+ */
+static bool
+posting_payload_valid(const uint8 *p, Size n, uint64 n_tids)
+{
+    Size    bloom_bytes = (PG_TRE_BLOOM_TUPLE_BITS + 7) / 8;
+
+    for (; n_tids > 0; n_tids--)
+    {
+        uint16  n_pos;
+        Size    step;
+
+        if (n < sizeof(uint16))
+            return false;
+        memcpy(&n_pos, p, sizeof(uint16));
+        step = sizeof(uint16) + (Size) n_pos * sizeof(uint32) + bloom_bytes;
+        if (step > n)
+            return false;
+        p += step;
+        n -= step;
+    }
+    return n == 0;
 }
 
 static inline bool
@@ -923,10 +951,19 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
          * postings live inline in an upper leaf and never occupy a
          * posting_leaf page at all -- so it is the site that matters most.
          * Unchecked, a damaged blob would read as zero TIDs with no error.
+         * Indexes built before 3.0.0 have a payload after the map.
          */
+        Size    sm_len;
+
         posting_check_sm_len(s->inline_bytes, "inline", InvalidBlockNumber);
-        s->smap = posting_open_stored_sm(s->inline_data, s->inline_bytes);
-        if (s->smap == NULL)
+        sm_len = posting_stored_sm_len(s->inline_data, s->inline_bytes);
+        s->smap = (sm_len > 0)
+            ? posting_open_stored_sm(s->inline_data, sm_len) : NULL;
+        if (s->smap == NULL ||
+            (sm_len < s->inline_bytes &&
+             !posting_payload_valid(s->inline_data + sm_len,
+                                    s->inline_bytes - sm_len,
+                                    sm_cardinality(s->smap))))
             ereport(ERROR,
                     (errcode(ERRCODE_DATA_CORRUPTED),
                      errmsg("pg_tre: corrupt inline sparsemap in posting "
