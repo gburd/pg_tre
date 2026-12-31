@@ -1,4 +1,4 @@
-# pg_tre on-disk page format (v3, v4)
+# pg_tre on-disk page format
 
 Authoritative declarations live in `include/pg_tre/page.h`.  This
 document is the narrative reference and the place where format
@@ -11,6 +11,15 @@ standard `PageHeaderData` at offset 0 and end with a
 
 ## Format version history
 
+- **v11 (4.4.0)**: Dense TID packing.  Postings and the pending list
+  store a heap TID as `block * (MaxHeapTuplesPerPage + 1) + offset`
+  instead of `block << 16 | offset`, which makes postings over long
+  documents 2 to 2.5 times smaller.  The meta field `tid_packing`
+  records which packing an index uses.  A v6-v10 index has
+  `tid_packing = 0` (legacy) and is read and written as before, with NO
+  REINDEX; only CREATE INDEX and REINDEX produce the dense packing.
+  4.3.x and older refuse any page stamped v11, including the pages 4.4.0
+  or later wrote in a legacy index, so a downgrade needs REINDEX.
 - **v10 (3.2.0)**: SuRF (Succinct Range Filter) tier.  Adds a new page
   kind `PG_TRE_PAGE_SURF` holding the serialized SuRF-Base image (a
   LOUDS-Sparse trie over the order-preserving trigram key
@@ -26,6 +35,10 @@ standard `PageHeaderData` at offset 0 and end with a
   `PG_TRE_PAGE_RANGE` is no longer emitted and `root_range` is a reserved
   meta field pinned to `InvalidBlockNumber`.  The freed WAL opcode
   `XLOG_PTRE_RANGE_UPDATE` (0x70) is reused as `XLOG_PTRE_SURF_UPDATE`.
+- **v9 (3.0.0)**: Posting leaves without a payload.  New leaves hold only
+  the sparsemap (`payload_bytes = 0`); the per-TID positions and bloom
+  are gone.  Readers ignore the payload on older leaves, so a v6-v8
+  index reads unchanged with NO REINDEX.
 - **v8 (2.0.0-dev)**: Posting-page coalescing.  Adds a new page kind
   `PG_TRE_PAGE_POSTING_COALESCED` that packs the postings of multiple
   trigrams onto one page, addressed by a slot index carried in the
