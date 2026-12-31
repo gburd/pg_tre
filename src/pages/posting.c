@@ -951,7 +951,9 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
          * postings live inline in an upper leaf and never occupy a
          * posting_leaf page at all -- so it is the site that matters most.
          * Unchecked, a damaged blob would read as zero TIDs with no error.
-         * Indexes built before 3.0.0 have a payload after the map.
+         * Indexes built before 3.0.0 have a payload after the map; a
+         * dense index (4.4.0 or later) never does, so there the map must
+         * fill the blob.
          */
         Size    sm_len;
 
@@ -961,9 +963,10 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
             ? posting_open_stored_sm(s->inline_data, sm_len) : NULL;
         if (s->smap == NULL ||
             (sm_len < s->inline_bytes &&
-             !posting_payload_valid(s->inline_data + sm_len,
-                                    s->inline_bytes - sm_len,
-                                    sm_cardinality(s->smap))))
+             (s->packing != PG_TRE_TID_LEGACY ||
+              !posting_payload_valid(s->inline_data + sm_len,
+                                     s->inline_bytes - sm_len,
+                                     sm_cardinality(s->smap)))))
             ereport(ERROR,
                     (errcode(ERRCODE_DATA_CORRUPTED),
                      errmsg("pg_tre: corrupt inline sparsemap in posting "
