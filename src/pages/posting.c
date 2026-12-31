@@ -96,12 +96,14 @@ posting_check_sm_len(Size n, const char *what, BlockNumber blk)
  * stream: so sm_get_size() may legitimately differ from the stored length.
  * A size mismatch over a byte-identical prefix means no rewrite happened,
  * so the stored length runs past the map (or its chunk count was lowered):
- * corrupt.  A truncated or inflated stream already fails sm_open_copy().
+ * corrupt.  A truncated or inflated stream already fails sm_open_copy(),
+ * but only with no slack: sparsemap walks the slack too, and would take its
+ * zeros for the cut-off payload words and rewrite them as a legacy shape.
  */
 static sm_t *
 posting_open_stored_sm(const uint8 *bytes, Size n)
 {
-    sm_t   *sm = sm_open_copy(bytes, n, 64);
+    sm_t   *sm = sm_open_copy(bytes, n, 0);
     Size    sz;
 
     if (sm == NULL)
