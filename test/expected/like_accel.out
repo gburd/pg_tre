@@ -96,5 +96,40 @@ SELECT count(*) AS short_seq FROM la_t WHERE body LIKE '%xy%';
        300
 (1 row)
 
+-- A NULL key that the planner cannot remove (array element, join key,
+-- generic-plan parameter) matches nothing.
+SET enable_seqscan = off; SET enable_indexscan = on; SET enable_bitmapscan = on;
+SET
+SET
+SET
+SELECT count(*) AS null_element FROM la_t
+ WHERE body LIKE ANY (ARRAY['%needle_xyz%', NULL]);
+ null_element 
+--------------
+          300
+(1 row)
+
+SELECT count(*) AS null_join_key
+  FROM (VALUES ('%needle_xyz%'), (NULL)) k(p),
+       LATERAL (SELECT 1 FROM la_t WHERE body LIKE k.p OFFSET 0) x;
+ null_join_key 
+---------------
+           300
+(1 row)
+
+SET plan_cache_mode = force_generic_plan;
+SET
+PREPARE la_q(text) AS SELECT count(*) AS null_param FROM la_t WHERE body LIKE $1;
+PREPARE
+EXECUTE la_q(NULL);
+ null_param 
+------------
+          0
+(1 row)
+
+DEALLOCATE la_q;
+DEALLOCATE
+RESET plan_cache_mode;
+RESET
 DROP TABLE la_t;
 DROP TABLE

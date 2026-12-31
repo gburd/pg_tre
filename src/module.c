@@ -1272,7 +1272,7 @@ pg_tre_similarity_pattern(PG_FUNCTION_ARGS)
 {
     text                  *input    = PG_GETARG_TEXT_PP(0);
     struct TrePatternData *pat      = (struct TrePatternData *)
-                                       PG_GETARG_POINTER(1);
+                                       PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
     char                  *pat_text;
     int                    pat_len;
     int32                  max_cost;
@@ -1297,21 +1297,23 @@ pg_tre_distance_pattern(PG_FUNCTION_ARGS)
 {
     text                  *input    = PG_GETARG_TEXT_PP(0);
     struct TrePatternData *pat      = (struct TrePatternData *)
-                                       PG_GETARG_POINTER(1);
+                                       PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
     char                  *pat_text;
     int                    pat_len;
     int32                  max_cost;
+    int32                  cost_ins, cost_del, cost_subst;
     void                  *compiled;
     TreMatchResult         result;
 
     pat_text = tre_pattern_get_text(pat, &pat_len);
     max_cost = tre_pattern_get_max_cost(pat);
+    tre_pattern_get_costs(pat, &cost_ins, &cost_del, &cost_subst);
 
     compiled = tre_cache_lookup(pat_text, pat_len, PG_GET_COLLATION());
     result = pg_tre_match_guarded(compiled, PG_GET_COLLATION(),
                           VARDATA_ANY(input),
                           VARSIZE_ANY_EXHDR(input),
-                          max_cost, 1, 1, 1,
+                          max_cost, cost_ins, cost_del, cost_subst,
                           INT_MAX, INT_MAX, INT_MAX, INT_MAX, false);
 
     if (!result.matched)

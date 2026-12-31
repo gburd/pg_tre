@@ -26,6 +26,8 @@
 #include "access/relscan.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "catalog/index.h"
+#include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
 #include "nodes/tidbitmap.h"
@@ -73,8 +75,11 @@ extern void tre_cache_release(void *compiled);
 typedef struct OrderEntry
 {
     uint64  packed_tid;
-    int32   dist;
+    int32   dist[FLEXIBLE_ARRAY_MEMBER];    /* one per ORDER BY key */
 } OrderEntry;
+
+/* OrderEntry.dist of a row the pattern does not match: a NULL distance. */
+#define KNN_NO_MATCH    PG_INT32_MAX
 
 typedef struct TreScanState
 {
@@ -82,6 +87,7 @@ typedef struct TreScanState
     TreParseCtx    parse_ctx;
     TrigramQuery   q;
     bool           query_valid;
+    bool           null_key;    /* a WHERE key is NULL: no row can match */
 
     /*
      * KNN / ORDER BY <@> state.  Populated lazily on first amgettuple
@@ -102,13 +108,11 @@ typedef struct TreScanState
      * leaving any tail of the sorted array untouched.
      */
     bool             knn_ready;
-    OrderEntry      *knn_entries;
+    char            *knn_entries;    /* knn_n OrderEntry, knn_entry_size each */
+    Size             knn_entry_size;
     int              knn_n;
     int              knn_pos;
     int              knn_markpos;    /* saved knn_pos for ammarkpos/amrestrpos */
-    void            *knn_compiled;   /* tre_cache_lookup() result */
-    int32            knn_max_cost;
-    AttrNumber       knn_body_attno;
 } TreScanState;
 
 IndexScanDesc
@@ -127,8 +131,6 @@ pg_tre_ambeginscan(Relation index, int nkeys, int norderbys)
     st->knn_n = 0;
     st->knn_pos = 0;
     st->knn_markpos = -1;
-    st->knn_compiled = NULL;
-    st->knn_body_attno = InvalidAttrNumber;
 
     /*
      * RelationGetIndexScan does NOT allocate xs_orderbyvals /
@@ -170,19 +172,33 @@ pg_tre_amrescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     /* Reset per-scan context. */
     MemoryContextReset(st->scan_cxt);
     st->query_valid = false;
+    st->null_key = false;
     /* Reset KNN state (memory was in scan_cxt, just freed). */
     st->knn_ready = false;
     st->knn_entries = NULL;
     st->knn_n = 0;
     st->knn_pos = 0;
     st->knn_markpos = -1;
-    st->knn_compiled = NULL;
-    st->knn_body_attno = InvalidAttrNumber;
 
     if (scan->numberOfKeys < 1 && scan->numberOfOrderBys < 1)
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("pg_tre: scan requires at least one key or ORDER BY")));
+
+    /*
+     * Our operators are strict, so a NULL key matches nothing.  The planner
+     * removes a NULL constant, but not a NULL array element, parameter or
+     * join key.
+     */
+    for (int i = 0; i < scan->numberOfKeys; i++)
+    {
+        if (scan->keyData[i].sk_flags & SK_ISNULL)
+        {
+            st->null_key = true;
+            st->query_valid = true;
+            return;
+        }
+    }
 
     /*
      * Pick the pattern source.  Prefer the WHERE clause's %~~ argument
@@ -955,6 +971,9 @@ pg_tre_amgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 
     count_index_search(scan);
 
+    if (st->null_key)
+        return 0;
+
     /*
      * SuRF prefilter: an anchored-prefix pattern whose leading trigram key
      * is absent from the whole index can be rejected without touching the
@@ -1067,10 +1086,11 @@ pg_tre_amendscan(IndexScanDesc scan)
  * Algorithm:
  *   1. On first call after amrescan, build the candidate sparsemap
  *      (same logic as amgetbitmap).
- *   2. For each candidate TID, fetch the heap tuple with the scan
- *      snapshot, extract the indexed text, compute the exact edit
- *      distance.  Skip TIDs that are not visible to the snapshot
- *      (the executor would have skipped them too).
+ *   2. For each candidate TID, fetch the visible row of its HOT chain,
+ *      compute the indexed value and its exact edit distance to each
+ *      ORDER BY pattern.  Skip TIDs with no visible row (the executor
+ *      would skip them too).  Keep a row that a pattern does not match:
+ *      its distance is NULL, which sorts last.
  *   3. Sort by (distance ASC, packed_tid ASC).  Tie-breaking on the
  *      TID gives a stable, repeatable ordering for tests.
  *   4. Stream entries one at a time on subsequent calls.
@@ -1092,109 +1112,303 @@ pg_tre_amendscan(IndexScanDesc scan)
  * results without paying the full sort.
  * ------------------------------------------------------------------ */
 
+/* qsort_arg comparator; arg points to the number of ORDER BY keys. */
 static int
-knn_entry_cmp(const void *a, const void *b)
+knn_entry_cmp(const void *a, const void *b, void *arg)
 {
     const OrderEntry *ea = a;
     const OrderEntry *eb = b;
+    int         nkeys = *(const int *) arg;
 
-    if (ea->dist != eb->dist)
-        return (ea->dist < eb->dist) ? -1 : 1;
+    for (int i = 0; i < nkeys; i++)
+        if (ea->dist[i] != eb->dist[i])
+            return (ea->dist[i] < eb->dist[i]) ? -1 : 1;
     if (ea->packed_tid < eb->packed_tid) return -1;
     if (ea->packed_tid > eb->packed_tid) return 1;
     return 0;
 }
 
-/*
- * Locate the heap attribute number for the indexed column.  pg_tre is
- * single-column, so we always look at index attribute 1.  indkey holds
- * the heap attribute numbers for each indexed column.
- */
-static AttrNumber
-resolve_body_attno(Relation indexRel)
+/* One ORDER BY key: its pattern, compiled and pinned, and its costs. */
+typedef struct KnnKey
 {
-    if (indexRel->rd_index == NULL ||
-        indexRel->rd_index->indnatts < 1)
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("pg_tre: index has no indexed attributes")));
-    return indexRel->rd_index->indkey.values[0];
+    void   *compiled;       /* NULL for a NULL key: every distance is NULL */
+    int32   max_cost;
+    int32   cost_ins;
+    int32   cost_del;
+    int32   cost_subst;
+} KnnKey;
+
+/* What knn_build needs to compute the distances of one row. */
+typedef struct KnnState
+{
+    int         nkeys;      /* 0 when the scan has no ORDER BY */
+    KnnKey     *keys;
+    Oid         collation;
+    IndexInfo  *index_info;
+    EState     *estate;
+    TupleTableSlot *slot;   /* the row, stored by the caller */
+} KnnState;
+
+/*
+ * Pin each ORDER BY pattern.  The handles are held across a loop that can
+ * run arbitrary expressions and compile other patterns, which would evict,
+ * and free, an unpinned one.
+ */
+static void
+knn_open_keys(IndexScanDesc scan, KnnState *ks)
+{
+    for (int i = 0; i < ks->nkeys; i++)
+    {
+        KnnKey     *key = &ks->keys[i];
+        struct TrePatternData *pat;
+        char       *text;
+        int         len;
+
+        if (scan->orderByData[i].sk_flags & SK_ISNULL)
+            continue;
+        pat = (struct TrePatternData *)
+            PG_DETOAST_DATUM(scan->orderByData[i].sk_argument);
+        text = tre_pattern_get_text(pat, &len);
+        key->max_cost = tre_pattern_get_max_cost(pat);
+        tre_pattern_get_costs(pat, &key->cost_ins, &key->cost_del,
+                              &key->cost_subst);
+        /*
+         * Match under the index column's collation, which is what the
+         * planner matched against the operator's input collation, so the
+         * distances here and the executor's %~~ recheck agree.
+         */
+        key->compiled = tre_cache_lookup_pinned(text, len, ks->collation);
+    }
 }
 
+/* Fill dist[] with the distance of ks->slot's row to each ORDER BY pattern. */
+static void
+knn_distances(KnnState *ks, int32 *dist)
+{
+    Datum       values[INDEX_MAX_KEYS];
+    bool        isnull[INDEX_MAX_KEYS];
+    MemoryContext old;
+    text       *body = NULL;
+
+    ResetPerTupleExprContext(ks->estate);
+    old = MemoryContextSwitchTo(GetPerTupleMemoryContext(ks->estate));
+
+    /* FormIndexDatum, because the index can be on an expression. */
+    GetPerTupleExprContext(ks->estate)->ecxt_scantuple = ks->slot;
+    FormIndexDatum(ks->index_info, ks->slot, ks->estate, values, isnull);
+    if (!isnull[0])
+        body = DatumGetTextPP(values[0]);
+
+    for (int i = 0; i < ks->nkeys; i++)
+    {
+        KnnKey     *key = &ks->keys[i];
+        TreMatchResult r;
+
+        dist[i] = KNN_NO_MATCH;
+        if (body == NULL || key->compiled == NULL)
+            continue;
+        pg_tre_set_collation(ks->collation);
+        r = tre_do_match(key->compiled,
+                         VARDATA_ANY(body), VARSIZE_ANY_EXHDR(body),
+                         key->max_cost, key->cost_ins, key->cost_del,
+                         key->cost_subst,
+                         INT_MAX, INT_MAX, INT_MAX, INT_MAX, false);
+        pg_tre_check_match_timeout(&r);
+        if (r.matched)
+            dist[i] = r.cost;
+    }
+    MemoryContextSwitchTo(old);
+}
+
+/* Append an entry for tid and return it, for the caller to set dist[]. */
+static OrderEntry *
+knn_add_entry(TreScanState *st, int *cap, uint64 packed_tid)
+{
+    OrderEntry *e;
+
+    if (st->knn_n >= *cap)
+    {
+        *cap *= 2;
+        st->knn_entries = repalloc_huge(st->knn_entries,
+                                        st->knn_entry_size * *cap);
+    }
+    e = (OrderEntry *) (st->knn_entries + st->knn_entry_size * st->knn_n);
+    e->packed_tid = packed_tid;
+    st->knn_n++;
+    return e;
+}
+
+/*
+ * The index has no filter for this pattern: consider every heap row.  This
+ * degrades to a sequential scan but preserves correctness; the cost
+ * estimator should already have steered the planner away when it can.
+ */
+static void
+knn_scan_heap(IndexScanDesc scan, TreScanState *st, KnnState *ks,
+              Relation heap, int *cap)
+{
+    const PgTreTidPacking pk = pg_tre_tid_packing(scan->indexRelation);
+    TableScanDesc heapscan;
+    HeapTuple     htup;
+    /*
+     * HOT-chain root map for the page currently being scanned.
+     *
+     * An index scan must hand the executor the TID of a HOT chain's
+     * ROOT, never a heap-only successor.  index_fetch_heap ->
+     * heap_hot_search_buffer walks forward from the TID it is given
+     * and bails immediately if that TID is itself a HEAP_ONLY tuple
+     * (at_chain_start && HeapTupleIsHeapOnly), so returning a
+     * successor's own t_self silently yields nothing.
+     *
+     * heap_getnext hands back the CURRENT version, which after any
+     * HOT update IS a heap-only successor -- so this loop was
+     * emitting unreachable TIDs and the executor dropped every one.
+     * Effect scaled with churn: one no-VACUUM `UPDATE t SET c = c`
+     * pass lost a row, three lost 16 of 1473, and a production heap
+     * with 27.2M lifetime updates lost 169 of 185.  amgetbitmap was
+     * unaffected because it reports whole blocks and lets the
+     * executor recheck, so the index's tuple-level TIDs never matter.
+     *
+     * Same fix heapam_index_build_range_scan uses: build a
+     * per-page root map with heap_get_root_tuples() and translate.
+     */
+    OffsetNumber *root_offsets = palloc(MaxHeapTuplesPerPage *
+                                        sizeof(OffsetNumber));
+    BlockNumber   root_blkno = InvalidBlockNumber;
+
+    heapscan = table_beginscan_strat(heap, scan->xs_snapshot, 0, NULL,
+                                     true /* allow_strat */, true /* allow_sync */);
+    while ((htup = heap_getnext(heapscan, ForwardScanDirection)) != NULL)
+    {
+        HeapScanDesc    hscan = (HeapScanDesc) heapscan;
+        ItemPointerData tid = htup->t_self;
+        OrderEntry     *e;
+
+        CHECK_FOR_INTERRUPTS();
+
+        /*
+         * Translate a heap-only tuple to its HOT chain root, which is
+         * the only TID an index scan may hand the executor.  The root
+         * map is (re)built per page; it is also rebuilt when a
+         * heap-only tuple maps to InvalidOffsetNumber, which can
+         * happen because we hold only AccessShareLock and a
+         * concurrent HOT update may have extended a chain since the
+         * map was taken (heapam_index_build_range_scan documents the
+         * same case under ShareUpdateExclusiveLock).
+         */
+        if (HeapTupleIsHeapOnly(htup))
+        {
+            BlockNumber  blk = ItemPointerGetBlockNumber(&tid);
+            OffsetNumber off = ItemPointerGetOffsetNumber(&tid);
+
+            if (root_blkno != blk ||
+                root_offsets[off - 1] == InvalidOffsetNumber)
+            {
+                LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_SHARE);
+                heap_get_root_tuples(BufferGetPage(hscan->rs_cbuf),
+                                     root_offsets);
+                LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
+                root_blkno = blk;
+            }
+
+            if (root_offsets[off - 1] != InvalidOffsetNumber)
+                ItemPointerSetOffsetNumber(&tid, root_offsets[off - 1]);
+            /*
+             * Still unmapped: the chain root is genuinely
+             * unreachable.  Emit the tuple's own TID rather than
+             * dropping it -- the executor's recheck decides, and a
+             * false positive is recoverable where a lost row is not.
+             */
+        }
+
+        e = knn_add_entry(st, cap, pg_tre_pack_tid(pk, &tid));
+        if (ks->nkeys > 0)
+        {
+            ExecStoreBufferHeapTuple(htup, ks->slot, hscan->rs_cbuf);
+            knn_distances(ks, e->dist);
+        }
+    }
+    if (ks->nkeys > 0)
+        ExecClearTuple(ks->slot);
+    table_endscan(heapscan);
+    pfree(root_offsets);
+}
+
+/* Consider the rows in the candidate map. */
+static void
+knn_scan_candidates(IndexScanDesc scan, TreScanState *st, KnnState *ks,
+                    Relation heap, const sm_t *candidates, int *cap)
+{
+    const PgTreTidPacking pk = pg_tre_tid_packing(scan->indexRelation);
+    IndexFetchTableData *fetch = NULL;
+    uint64      idx = SM_IDX_MAX;
+    sm_cursor_t cur = SM_CURSOR_INIT;
+
+    if (ks->nkeys > 0)
+#if PG_VERSION_NUM >= 190000
+        fetch = table_index_fetch_begin(heap, 0);
+#else
+        fetch = table_index_fetch_begin(heap);
+#endif
+
+    while ((idx = sm_next_member(candidates, idx, &cur)) != SM_IDX_MAX)
+    {
+        OrderEntry *e;
+
+        CHECK_FOR_INTERRUPTS();
+
+        if (ks->nkeys > 0)
+        {
+            ItemPointerData tid;
+            bool        call_again = false;
+
+            /*
+             * The index stores the root of a HOT chain; this finds the
+             * member the snapshot sees.
+             */
+            pg_tre_unpack_tid(pk, idx, &tid);
+            if (!table_index_fetch_tuple(fetch, &tid, scan->xs_snapshot,
+                                         ks->slot, &call_again, NULL))
+                continue;
+            e = knn_add_entry(st, cap, idx);
+            knn_distances(ks, e->dist);
+        }
+        else
+            (void) knn_add_entry(st, cap, idx);
+    }
+
+    if (fetch != NULL)
+        table_index_fetch_end(fetch);
+}
+
+/* Collect, and for ORDER BY sort, every row amgettuple will return. */
 static void
 knn_build(IndexScanDesc scan, TreScanState *st)
 {
-    const PgTreTidPacking pk = pg_tre_tid_packing(scan->indexRelation);
     MemoryContext old;
-    /* Read in PG_FINALLY: must be a volatile pointer (sm_t *volatile), not
-     * a pointer to volatile -- see tre_compute_candidate_sm. */
-    sm_t *volatile result = NULL;
-    bool          always_true = false;
-    Relation      heap = scan->heapRelation;
-    bool          opened_heap = false;
-    AttrNumber    body_attno;
-    void * volatile compiled = NULL;
-    Oid           collation = scan->indexRelation->rd_indcollation[0];
-    int32         max_cost = 0;
-    int32         cost_ins = 1, cost_del = 1, cost_subst = 1;
-    struct TrePatternData *pat;
-    char         *pat_text;
-    int           pat_len;
-    int           cap = 64;
-    volatile int  n_entries = 0;
-    OrderEntry   *volatile entries;
-    bool          have_orderby = (scan->numberOfOrderBys >= 1 &&
-                                  scan->orderByData != NULL);
-    volatile bool deadline_armed = false;
+    Relation    heap = scan->heapRelation;
+    bool        opened_heap = false;
+    bool        always_true = false;
+    int         cap = 64;
+    KnnState   *ks;
 
     if (!st->query_valid)
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("pg_tre: amgettuple called without amrescan")));
 
+    st->knn_entries = NULL;
+    st->knn_n = 0;
+    st->knn_pos = 0;
+    st->knn_ready = true;
+
     /*
-     * SuRF prefilter (same as amgetbitmap): if the anchored-prefix trigram
-     * key is absent from the whole index, no row can match -- leave the
-     * KNN result set empty.
+     * Nothing can match a NULL key, nor (SuRF prefilter, same as
+     * amgetbitmap) an anchored prefix whose trigram key is absent from the
+     * whole index.
      */
-    if (pg_tre_surf_prefilter_rejects(scan, st))
-    {
-        st->knn_entries = NULL;
-        st->knn_n = 0;
-        st->knn_pos = 0;
-        st->knn_ready = true;
+    if (st->null_key || pg_tre_surf_prefilter_rejects(scan, st))
         return;
-    }
-
-    /*
-     * Distance pattern: only relevant when an ORDER BY operator is
-     * present.  When the planner picks Index Scan as a non-KNN path
-     * (no ORDER BY), we still emit candidate TIDs but skip the
-     * distance pipeline entirely; entries[].dist stays 0 and
-     * xs_orderbyvals stays untouched.
-     *
-     * Pin the compiled pattern: the handle is held across the long
-     * heap_getnext / sm_next_member loop below, which can re-enter the
-     * planner/executor (toast fetches, etc.) and compile other regexes,
-     * evicting an unpinned entry out from under us (use-after-free).
-     * The pin is dropped in the PG_FINALLY block.
-     */
-    if (have_orderby)
-    {
-        pat = (struct TrePatternData *)
-              PG_DETOAST_DATUM(scan->orderByData[0].sk_argument);
-        pat_text = tre_pattern_get_text(pat, &pat_len);
-        max_cost = tre_pattern_get_max_cost(pat);
-        tre_pattern_get_costs(pat, &cost_ins, &cost_del, &cost_subst);
-        /*
-         * Match under the index column's collation, which is what the
-         * planner matched against the operator's input collation, so the
-         * distances here and the executor's %~~ recheck agree.
-         */
-        compiled = tre_cache_lookup_pinned(pat_text, pat_len, collation);
-    }
-
-    body_attno = resolve_body_attno(scan->indexRelation);
 
     if (heap == NULL)
     {
@@ -1204,281 +1418,67 @@ knn_build(IndexScanDesc scan, TreScanState *st)
     }
 
     old = MemoryContextSwitchTo(st->scan_cxt);
-    entries = palloc(sizeof(*entries) * cap);
+    ks = palloc0(sizeof(KnnState));
+    ks->collation = scan->indexRelation->rd_indcollation[0];
+    /* No ORDER BY: emit the candidates, for the executor to recheck. */
+    if (scan->orderByData != NULL)
+        ks->nkeys = scan->numberOfOrderBys;
+    if (ks->nkeys > 0)
+    {
+        ks->keys = palloc0(sizeof(KnnKey) * ks->nkeys);
+        ks->index_info = BuildIndexInfo(scan->indexRelation);
+        ks->estate = CreateExecutorState();
+        ks->slot = table_slot_create(heap, NULL);
+    }
+    st->knn_entry_size = MAXALIGN(offsetof(OrderEntry, dist) +
+                                  sizeof(int32) * ks->nkeys);
+    st->knn_entries = palloc(st->knn_entry_size * cap);
 
     /*
-     * Consolidated cleanup region (H2 + H3 + C1): the match-timeout
-     * deadline, the pinned compiled pattern, and the malloc-backed
-     * candidate sparsemap must all be released on both normal and
-     * error (longjmp) exit.  A corrupt-page ERROR or OOM inside any of
-     * the ereport-capable calls below (heap_fetch, PG_DETOAST_DATUM,
-     * tre_do_match, sm_*) would otherwise skip the manual frees and
-     * leak / leave the cache entry pinned forever.
+     * The match deadline and the pinned patterns outlive an error unless
+     * released here; everything else belongs to the scan's memory context
+     * or resource owner.
      */
     PG_TRY();
     {
+        sm_t   *result;
+
+        knn_open_keys(scan, ks);
         result = tre_compute_candidate_sm(scan, st, &always_true);
-
-        /*
-         * Arm the per-match deadline once for the whole loop.  Only
-         * meaningful when we actually run tre_do_match (have_orderby);
-         * 0 => use the GUC-configured timeout.
-         */
-        if (have_orderby)
-        {
-            pg_tre_arm_match_deadline(0);
-            deadline_armed = true;
-        }
-
+        if (ks->nkeys > 0)
+            pg_tre_arm_match_deadline(0);   /* one budget for the scan */
         if (always_true)
-        {
-            /*
-             * No candidate filter from the index.  We must consider every
-             * heap row.  This degrades to a sequential scan but preserves
-             * correctness; the cost estimator should already have steered
-             * the planner away when this can be avoided.  Stream every
-             * row's TID through the same distance pipeline.
-             *
-             * When there is no ORDER BY (have_orderby == false), we still
-             * must run the executor's recheck path, so emit every TID and
-             * let the caller's xs_recheck decide.
-             */
-            TableScanDesc heapscan;
-            HeapTuple     htup;
-            TupleDesc     desc = RelationGetDescr(heap);
-            /*
-             * HOT-chain root map for the page currently being scanned.
-             *
-             * An index scan must hand the executor the TID of a HOT chain's
-             * ROOT, never a heap-only successor.  index_fetch_heap ->
-             * heap_hot_search_buffer walks forward from the TID it is given
-             * and bails immediately if that TID is itself a HEAP_ONLY tuple
-             * (at_chain_start && HeapTupleIsHeapOnly), so returning a
-             * successor's own t_self silently yields nothing.
-             *
-             * heap_getnext hands back the CURRENT version, which after any
-             * HOT update IS a heap-only successor -- so this loop was
-             * emitting unreachable TIDs and the executor dropped every one.
-             * Effect scaled with churn: one no-VACUUM `UPDATE t SET c = c`
-             * pass lost a row, three lost 16 of 1473, and a production heap
-             * with 27.2M lifetime updates lost 169 of 185.  amgetbitmap was
-             * unaffected because it reports whole blocks and lets the
-             * executor recheck, so the index's tuple-level TIDs never matter.
-             *
-             * Same fix heapam_index_build_range_scan uses: build a
-             * per-page root map with heap_get_root_tuples() and translate.
-             */
-            OffsetNumber *root_offsets = palloc(MaxHeapTuplesPerPage *
-                                                sizeof(OffsetNumber));
-            BlockNumber   root_blkno = InvalidBlockNumber;
-
-            heapscan = table_beginscan_strat(heap, scan->xs_snapshot, 0, NULL,
-                                             true /* allow_strat */, true /* allow_sync */);
-            while ((htup = heap_getnext(heapscan, ForwardScanDirection)) != NULL)
-            {
-                bool      isnull = false;
-                Datum     val;
-                text     *body;
-                int32     dist = 0;
-                ItemPointerData tid;
-
-                CHECK_FOR_INTERRUPTS();
-
-                if (have_orderby)
-                {
-                    TreMatchResult r;
-
-                    val = heap_getattr(htup, body_attno, desc, &isnull);
-                    if (isnull)
-                        continue;
-                    body = (text *) PG_DETOAST_DATUM_PACKED(val);
-                    pg_tre_set_collation(collation);
-                    r = tre_do_match(compiled,
-                                     VARDATA_ANY(body), VARSIZE_ANY_EXHDR(body),
-                                     max_cost, cost_ins, cost_del, cost_subst,
-                                     INT_MAX, INT_MAX, INT_MAX, INT_MAX, false);
-                    pg_tre_check_match_timeout(&r);
-                    if (!r.matched)
-                        continue;       /* NULLS LAST: drop no-match rows */
-                    dist = r.cost;
-                }
-
-                ItemPointerCopy(&htup->t_self, &tid);
-
-                /*
-                 * Translate a heap-only tuple to its HOT chain root, which is
-                 * the only TID an index scan may hand the executor.  The root
-                 * map is (re)built per page; it is also rebuilt when a
-                 * heap-only tuple maps to InvalidOffsetNumber, which can
-                 * happen because we hold only AccessShareLock and a
-                 * concurrent HOT update may have extended a chain since the
-                 * map was taken (heapam_index_build_range_scan documents the
-                 * same case under ShareUpdateExclusiveLock).
-                 */
-                if (HeapTupleIsHeapOnly(htup))
-                {
-                    HeapScanDesc hscan = (HeapScanDesc) heapscan;
-                    BlockNumber  blk = ItemPointerGetBlockNumber(&tid);
-                    OffsetNumber off = ItemPointerGetOffsetNumber(&tid);
-
-                    if (root_blkno != blk ||
-                        root_offsets[off - 1] == InvalidOffsetNumber)
-                    {
-                        Page page = BufferGetPage(hscan->rs_cbuf);
-
-                        LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_SHARE);
-                        heap_get_root_tuples(page, root_offsets);
-                        LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
-                        root_blkno = blk;
-                    }
-
-                    if (root_offsets[off - 1] != InvalidOffsetNumber)
-                        ItemPointerSetOffsetNumber(&tid, root_offsets[off - 1]);
-                    /*
-                     * Still unmapped: the chain root is genuinely
-                     * unreachable.  Emit the tuple's own TID rather than
-                     * dropping it -- the executor's recheck decides, and a
-                     * false positive is recoverable where a lost row is not.
-                     */
-                }
-
-                if (n_entries >= cap)
-                {
-                    cap *= 2;
-                    entries = repalloc(entries, sizeof(*entries) * cap);
-                }
-                entries[n_entries].packed_tid = pg_tre_pack_tid(pk, &tid);
-                entries[n_entries].dist = dist;
-                n_entries++;
-            }
-            table_endscan(heapscan);
-            pfree(root_offsets);
-            ereport(DEBUG1,
-                    (errmsg("pg_tre: amgettuple always_true path streamed %d "
-                            "heap TIDs (recheck will filter)", n_entries)));
-        }
-        else if (result != NULL && sm_cardinality(result) > 0)
-        {
-            uint64 idx = SM_IDX_MAX;
-            sm_cursor_t scur = SM_CURSOR_INIT;
-
-            while ((idx = sm_next_member(result, idx, &scur)) != SM_IDX_MAX)
-            {
-                ItemPointerData tid;
-                int32           dist = 0;
-
-                CHECK_FOR_INTERRUPTS();
-
-                pg_tre_unpack_tid(pk, idx, &tid);
-
-                if (have_orderby)
-                {
-                    HeapTupleData   htup;
-                    Buffer          buf = InvalidBuffer;
-                    TupleDesc       desc;
-                    bool            isnull = false;
-                    Datum           val;
-                    text           *body;
-                    TreMatchResult  r;
-
-                    ItemPointerCopy(&tid, &htup.t_self);
-
-                    if (!heap_fetch(heap, scan->xs_snapshot, &htup, &buf, false))
-                    {
-                        if (BufferIsValid(buf))
-                            ReleaseBuffer(buf);
-                        continue;       /* not visible; executor would skip too */
-                    }
-
-                    desc = RelationGetDescr(heap);
-                    val = heap_getattr(&htup, body_attno, desc, &isnull);
-                    if (isnull)
-                    {
-                        ReleaseBuffer(buf);
-                        continue;
-                    }
-                    body = (text *) PG_DETOAST_DATUM_PACKED(val);
-                    pg_tre_set_collation(collation);
-                    r = tre_do_match(compiled,
-                                     VARDATA_ANY(body), VARSIZE_ANY_EXHDR(body),
-                                     max_cost, cost_ins, cost_del, cost_subst,
-                                     INT_MAX, INT_MAX, INT_MAX, INT_MAX, false);
-                    ReleaseBuffer(buf);
-
-                    pg_tre_check_match_timeout(&r);
-                    if (!r.matched)
-                        continue;       /* false positive from trigram filter */
-                    dist = r.cost;
-                }
-
-                if (n_entries >= cap)
-                {
-                    cap *= 2;
-                    entries = repalloc(entries, sizeof(*entries) * cap);
-                }
-                entries[n_entries].packed_tid = idx;
-                entries[n_entries].dist = dist;
-                n_entries++;
-            }
-        }
-
-        /*
-         * Normal-path free of the malloc-backed candidate map.  Clear
-         * the pointer so the PG_FINALLY block does not double-free it.
-         */
-        if (result != NULL)
-        {
-            sm_free(result);
-            result = NULL;
-        }
+            knn_scan_heap(scan, st, ks, heap, &cap);
+        else if (result != NULL)
+            knn_scan_candidates(scan, st, ks, heap, result, &cap);
+        sm_free(result);
     }
     PG_FINALLY();
     {
-        if (deadline_armed)
+        if (ks->nkeys > 0)
             pg_tre_disarm_match_deadline();
-        if (result != NULL)
-            sm_free(result);
-        if (compiled != NULL)
-            tre_cache_release(compiled);
+        for (int i = 0; i < ks->nkeys; i++)
+            if (ks->keys[i].compiled != NULL)
+                tre_cache_release(ks->keys[i].compiled);
     }
     PG_END_TRY();
 
-    /*
-     * Sorting is only meaningful when ORDER BY is asking for it.
-     * Without ORDER BY, the order in which we emit TIDs does not
-     * affect query semantics (executor's recheck filters), but heap
-     * order tends to be more cache-friendly.  qsort still gives a
-     * stable, deterministic order for tests in either case.
-     */
-    if (have_orderby)
-        qsort((void *) entries, n_entries, sizeof(*entries), knn_entry_cmp);
+    if (ks->nkeys > 0)
+    {
+        qsort_arg(st->knn_entries, st->knn_n, st->knn_entry_size,
+                  knn_entry_cmp, &ks->nkeys);
+        ExecDropSingleTupleTableSlot(ks->slot);
+        FreeExecutorState(ks->estate);
+    }
 
     /*
-     * One line that distinguishes every way this path can legitimately or
-     * illegitimately produce zero rows.  The amgettuple path had NO
-     * instrumentation, which is why a field report of "plain Index Scan
-     * returns 0 rows while Bitmap on the same index returns 3" could not be
-     * localised from the outside: EXPLAIN's "Index Searches: 0" is expected
-     * here (the always_true path never descends the tree) and so says
-     * nothing.  With this, DEBUG1 tells you whether the candidate set was
-     * empty, whether always_true was taken, and how many TIDs were emitted.
+     * EXPLAIN cannot tell the ways this path returns no rows apart: an
+     * empty candidate set, or a heap scan that found nothing.
      */
     ereport(DEBUG1,
             (errmsg("pg_tre: amgettuple emitting %d TIDs "
-                    "(always_true=%d, candidates=%llu, orderby=%d)",
-                    n_entries, always_true ? 1 : 0,
-                    result != NULL
-                        ? (unsigned long long) sm_cardinality(result)
-                        : 0ULL,
-                    have_orderby ? 1 : 0)));
-
-    st->knn_entries     = (OrderEntry *) entries;
-    st->knn_n           = n_entries;
-    st->knn_pos         = 0;
-    st->knn_compiled    = compiled;
-    st->knn_max_cost    = max_cost;
-    st->knn_body_attno  = body_attno;
-    st->knn_ready       = true;
+                    "(always_true=%d, orderby=%d)",
+                    st->knn_n, always_true ? 1 : 0, ks->nkeys)));
 
     MemoryContextSwitchTo(old);
 
@@ -1513,35 +1513,21 @@ pg_tre_amgettuple(IndexScanDesc scan, ScanDirection dir)
     if (st->knn_pos >= st->knn_n)
         return false;
 
-    e = &st->knn_entries[st->knn_pos++];
+    e = (OrderEntry *) (st->knn_entries + st->knn_entry_size * st->knn_pos++);
     pg_tre_unpack_tid(pg_tre_tid_packing(scan->indexRelation), e->packed_tid,
                       &scan->xs_heaptid);
 
-    /*
-     * Tell the executor to recheck the WHERE clause: our trigram
-     * filters and the range-bloom pre-filter are approximate, and even
-     * the post-
-     * filter set still contains false positives that survive only
-     * because of the conservative-pass rules in tre_compute_candidate_sm.
-     */
+    /* The trigram filter is approximate: the executor rechecks WHERE. */
     scan->xs_recheck = true;
 
-    /*
-     * Publish the exact distance we computed.  The executor will use
-     * this as the row's ordering value; xs_recheckorderby = false
-     * tells it not to recompute (we already did).  ASC NULLS LAST
-     * semantics are preserved because we omitted no-match rows from
-     * the entries array (they correspond to NULL distances and the
-     * user's ORDER BY ... ASC LIMIT N never reaches them anyway).
-     *
-     * When the planner picked Index Scan without an ORDER BY clause,
-     * scan->numberOfOrderBys == 0 and xs_orderbyvals is unallocated;
-     * skip the publish entirely.
-     */
-    if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
+    /* The distances are exact, so it need not recompute those. */
+    if (scan->xs_orderbyvals != NULL)
     {
-        scan->xs_orderbyvals[0] = Int32GetDatum(e->dist);
-        scan->xs_orderbynulls[0] = false;
+        for (int i = 0; i < scan->numberOfOrderBys; i++)
+        {
+            scan->xs_orderbynulls[i] = (e->dist[i] == KNN_NO_MATCH);
+            scan->xs_orderbyvals[i] = Int32GetDatum(e->dist[i]);
+        }
     }
     scan->xs_recheckorderby = false;
 

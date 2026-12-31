@@ -116,6 +116,60 @@ SELECT (SELECT array_agg(id ORDER BY id) FROM idx) =
        (SELECT array_agg(id ORDER BY id) FROM seq)
        AS top5_matches;
 
+-- ----------------------------------------------------------------
+-- 5. The index order must equal the sort's in every case below: rows
+--    updated since the index was built, rows that the ORDER BY pattern
+--    does not match (NULL distance, last), a second sort key, weighted
+--    edit costs, and an index on an expression.
+-- ----------------------------------------------------------------
+CREATE TABLE ob_u (id int, s text, n int) WITH (fillfactor = 50);
+INSERT INTO ob_u VALUES (1, 'Needle timexxt'), (2, 'Needle timeout'),
+    (3, 'Needle timxout'), (4, 'Needle timeot'), (5, 'Needle timeoout'),
+    (6, 'Needle zzz');
+INSERT INTO ob_u SELECT g, md5(g::text) FROM generate_series(7, 5000) g;
+CREATE INDEX ob_u_s ON ob_u USING tre (s);
+CREATE INDEX ob_u_lower ON ob_u USING tre (lower(s));
+UPDATE ob_u SET n = 1 WHERE id IN (2, 5);
+ANALYZE ob_u;
+
+CREATE FUNCTION ob_agree(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE idx text; srt text; line text; ordered bool := false;
+BEGIN
+  q := 'SELECT string_agg(id || '':'' || coalesce(d::text, ''null''), '' '') '
+       'FROM (' || q || ' LIMIT 10) x';
+  PERFORM set_config('enable_seqscan', 'off', true),
+          set_config('enable_bitmapscan', 'off', true),
+          set_config('enable_sort', 'off', true),
+          set_config('enable_incremental_sort', 'off', true),
+          set_config('enable_indexscan', 'on', true);
+  FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+    ordered := ordered OR line LIKE '%Order By%';
+  END LOOP;
+  EXECUTE q INTO idx;
+  PERFORM set_config('enable_seqscan', 'on', true),
+          set_config('enable_sort', 'on', true),
+          set_config('enable_indexscan', 'off', true);
+  EXECUTE q INTO srt;
+  RETURN CASE WHEN NOT ordered THEN 'not index-ordered'
+              WHEN idx = srt THEN 'agree: ' || idx
+              ELSE 'DIFFER: index ' || idx || ' sort ' || srt END;
+END $$;
+SELECT ob_agree($$SELECT id, s <@> tre_pattern('timeout', 2) AS d FROM ob_u
+  WHERE s %~~ tre_pattern('Needle', 0)
+  ORDER BY s <@> tre_pattern('timeout', 2), s <@> tre_pattern('oout', 1)$$);
+SELECT ob_agree($$SELECT id, s <@> tre_pattern('timeout', 6, 1, 3, 5) AS d
+  FROM ob_u WHERE s %~~ tre_pattern('Needle', 0)
+  ORDER BY s <@> tre_pattern('timeout', 6, 1, 3, 5)$$);
+SELECT ob_agree($$SELECT id, lower(s) <@> tre_pattern('needle timeout', 1) AS d
+  FROM ob_u WHERE lower(s) %~~ tre_pattern('needle', 0)
+  ORDER BY lower(s) <@> tre_pattern('needle timeout', 1)$$);
+
+-- A pattern stored in a table has a short varlena header.
+CREATE TABLE ob_p AS SELECT tre_pattern('timeout', 2) AS p;
+SELECT 'Needle timxout' <@> p AS stored_pattern FROM ob_p;
+DROP TABLE ob_u, ob_p;
+DROP FUNCTION ob_agree(text);
+
 -- Cleanup
 RESET enable_seqscan;
 RESET enable_indexscan;
