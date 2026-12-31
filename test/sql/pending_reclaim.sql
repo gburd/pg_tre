@@ -29,7 +29,10 @@
 CREATE EXTENSION IF NOT EXISTS pg_tre;
 
 DROP TABLE IF EXISTS prc CASCADE;
-CREATE TABLE prc (id serial PRIMARY KEY, body text);
+-- A temporary table: whether a page is old enough to reuse then depends on
+-- this session alone.  With an ordinary table, any concurrent snapshot in the
+-- database (an autoanalyze is enough) legitimately delays the reclaim.
+CREATE TEMP TABLE prc (id serial PRIMARY KEY, body text);
 
 -- Build the index FIRST, then insert: that routes every entry through
 -- the pending list rather than the bulk build path.

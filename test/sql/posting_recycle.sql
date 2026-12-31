@@ -27,7 +27,10 @@ CREATE EXTENSION IF NOT EXISTS pg_tre;
 CREATE EXTENSION IF NOT EXISTS pg_freespacemap;
 
 DROP TABLE IF EXISTS prec CASCADE;
-CREATE TABLE prec (id serial PRIMARY KEY, body text);
+-- A temporary table: whether a page is old enough to reuse then depends on
+-- this session alone.  With an ordinary table, any concurrent snapshot in the
+-- database (an autoanalyze is enough) legitimately delays the reclaim.
+CREATE TEMP TABLE prec (id serial PRIMARY KEY, body text);
 
 -- 200K rows all sharing the trigram 'the' force that posting list (sparsemap-only as of 3.0.0) to
 -- split across many right-linked leaves.  The id is embedded so the

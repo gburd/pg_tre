@@ -27,7 +27,10 @@ CREATE EXTENSION IF NOT EXISTS pg_tre;
 CREATE EXTENSION IF NOT EXISTS pg_freespacemap;
 
 DROP TABLE IF EXISTS mpr CASCADE;
-CREATE TABLE mpr (id serial PRIMARY KEY, body text);
+-- A temporary table: whether a page is old enough to reuse then depends on
+-- this session alone.  With an ordinary table, any concurrent snapshot in the
+-- database (an autoanalyze is enough) legitimately delays the reclaim.
+CREATE TEMP TABLE mpr (id serial PRIMARY KEY, body text);
 
 INSERT INTO mpr (body)
 SELECT 'government electrification ' || md5(g::text)

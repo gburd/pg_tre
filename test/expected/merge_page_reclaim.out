@@ -31,7 +31,10 @@ CREATE EXTENSION
 DROP TABLE IF EXISTS mpr CASCADE;
 psql:test/sql/merge_page_reclaim.sql:29: NOTICE:  table "mpr" does not exist, skipping
 DROP TABLE
-CREATE TABLE mpr (id serial PRIMARY KEY, body text);
+-- A temporary table: whether a page is old enough to reuse then depends on
+-- this session alone.  With an ordinary table, any concurrent snapshot in the
+-- database (an autoanalyze is enough) legitimately delays the reclaim.
+CREATE TEMP TABLE mpr (id serial PRIMARY KEY, body text);
 CREATE TABLE
 INSERT INTO mpr (body)
 SELECT 'government electrification ' || md5(g::text)
