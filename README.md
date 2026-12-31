@@ -474,12 +474,12 @@ ORDER BY dist ASC NULLS LAST
 LIMIT 10;
 ```
 
-The `WHERE` clause uses the index to narrow the candidate set;
-the `ORDER BY` sorts those candidates in memory by edit
-distance.  `NULLS LAST` is the default for `ASC` ordering, so
-rows the executor recheck rejected (returning `NULL` from
-`<@>`) sort to the bottom — your `LIMIT 10` returns the ten
-closest matches.
+The index finds the rows that match the `WHERE` clause and can
+return them in order of edit distance, so `LIMIT 10` returns the
+ten closest matches.  A row with no match within the `ORDER BY`
+pattern's `max_cost` has a `NULL` distance and sorts last
+(`NULLS LAST` is the default for `ASC`).  That can happen only
+when the two patterns differ.
 
 ### Functions
 
@@ -499,19 +499,16 @@ first with no sign-inversion gymnastics.  This convention is
 inspired by [pg_textsearch][pgts]'s use of `<@>` for BM25 ranking
 and [pg_trgm]'s `<->` for trigram distance.
 
-### Index-side ORDER BY support is v2.0 work
+### Index-side ORDER BY
 
-Today the index narrows candidates via `%~~`; the
-`ORDER BY ... <@> ... LIMIT N` sort happens in the executor
-after recheck.  This is fine for selective queries but loses
-the top-`N` early-termination optimization on broad queries.
+Since 1.4.0 an index scan can return rows in `<@>` order, with no
+separate sort.  The query also needs a `WHERE` condition that the
+index can use on the same column; `ORDER BY ... <@> ...` alone
+does not use the index.
 
-Wiring `<@>` into the index access method as an order-by
-operator (so the AM can stream results in distance order and
-stop after N rows) requires a structural extension to
-`amapi`'s sort support and is planned for `v2.0`.  Until then,
-use a selective `WHERE` predicate to keep the candidate set
-small.
+The scan computes the distance of every candidate row before it
+returns the first one, so `LIMIT` does not make it cheaper.  Use
+a selective `WHERE` predicate to keep the candidate set small.
 
 [pgts]: https://github.com/timescale/pg_textsearch
 [pg_trgm]: https://www.postgresql.org/docs/current/pgtrgm.html

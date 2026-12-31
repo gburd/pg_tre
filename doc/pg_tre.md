@@ -170,7 +170,8 @@ close two strings are.
 `ORDER BY col <@> tre_pattern(...)` is satisfied directly
 by a KNN-style index scan that returns candidates in
 ascending-distance order; the executor recheck still
-confirms each row.  (Prior to 1.4.0 the operator only
+confirms each row.  The query also needs a `WHERE` condition
+that the index can use on `col`.  (Prior to 1.4.0 the operator only
 returned a per-row distance and `ORDER BY` sorted in the
 executor after `%~~`-driven candidate retrieval.)
 
@@ -183,10 +184,9 @@ ORDER BY dist ASC NULLS LAST
 LIMIT  10;
 ```
 
-The `WHERE` clause uses the index to narrow candidates; the
-`ORDER BY` sorts the candidate set by distance.  `NULLS LAST` is
-the default for `ASC` ordering, so rows the executor recheck
-rejected sort to the bottom.
+A row with no match within the `ORDER BY` pattern's `max_cost` has a
+`NULL` distance and sorts last (`NULLS LAST` is the default for `ASC`).
+That can happen only when the `WHERE` pattern is a different one.
 
 Inspired by `pg_textsearch`'s `<@>` for BM25 ranking and
 `pg_trgm`'s `<->` for trigram distance.  Unlike `pg_textsearch`,
