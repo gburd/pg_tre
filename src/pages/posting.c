@@ -1043,8 +1043,7 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
         }
 
         s->smap = posting_open_leaf_sm(hdr, s->cur_blk);
-        s->pinned_buf = InvalidBuffer;   /* already copied; release */
-        UnlockReleaseBuffer(buf);
+        s->pinned_buf = InvalidBuffer;   /* the map is a copy */
 
         if (min_tid_blk || max_tid_blk)
         {
@@ -1059,6 +1058,7 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
         }
 
         s->cur_blk = hdr->right_link;
+        UnlockReleaseBuffer(buf);
         *out = s->smap;
         return true;
     }
@@ -1670,6 +1670,7 @@ posting_leaf_inline_delete(Relation index, Buffer buf, BlockNumber blkno,
          * (repack_inline_posting copies the blob verbatim and returns the
          * same length), so the page content is byte-identical. */
         pfree(new_region);
+        GenericXLogAbort(state);
         return 0;
     }
 
