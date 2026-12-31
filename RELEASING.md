@@ -245,10 +245,14 @@ When releasing a version with breaking changes:
 If any on-disk format changed during a release cycle, bump the
 corresponding version constant before tagging:
 
-| Constant                 | Header                           | Purpose                       |
-|--------------------------|----------------------------------|-------------------------------|
-| `PG_TRE_FORMAT_VERSION`  | `include/pg_tre/page.h`          | Index meta + page format      |
-| `PG_TRE_RMGR_VERSION`    | `include/pg_tre/xlog.h`          | Custom rmgr WAL record format |
+| Constant                       | Header                     | Purpose                           |
+|--------------------------------|----------------------------|-----------------------------------|
+| `PG_TRE_FORMAT_VERSION_LATEST` | `include/pg_tre/pg_tre.h`  | Format of new pages and indexes   |
+| `PG_TRE_FORMAT_VERSION_MIN`    | `include/pg_tre/pg_tre.h`  | Oldest format this version reads  |
+
+When you raise `PG_TRE_FORMAT_VERSION_LATEST`, also add the previous
+version to `pg_tre_upgrade_page_to_latest()` in `src/util/upgrade.c`,
+and describe the new one in `doc/onpage_format.md`.
 
 Version bumps break upgrade compatibility — exclude incompatible
 old versions from the upgrade-tests matrix and document the
@@ -258,12 +262,12 @@ breaking change in release notes.
 
 | Workflow              | Trigger                                  | Purpose                              |
 |-----------------------|------------------------------------------|--------------------------------------|
-| `ci.yml`              | PR, push to main                         | Build + test on PG17/18/19 (gcc, clang), flake TAP per major |
-| `formatting.yml`      | PR (src/**)                              | clang-format check                   |
-| `pgspot.yml`          | push to main, PR (sql/**)                | Extension SQL security scan          |
-| `upgrade-tests.yml`   | PR (sql/** or pg_tre.control), weekly    | ALTER EXTENSION UPDATE matrix        |
-| `sanitizer-build-and-test.yml` | push to main                    | Regression suite in an ASan-built PostgreSQL (`scripts/asan-check.sh`) |
-| `nightly-stress.yml`  | daily                                    | stress / wal_audit / replication, plain and under ASan |
+| `ci.yml`              | PR, push to main, `v*` tag, manual       | Build + test on PG17/18/19 (gcc, clang), flake TAP per major |
+| `formatting.yml`      | PR (src/**, include/**), manual          | clang-format check                   |
+| `pgspot.yml`          | push to main, PR (sql/**), manual        | Extension SQL security scan          |
+| `upgrade-tests.yml`   | PR (SQL, page format, upgrade code), weekly, manual | ALTER EXTENSION UPDATE matrix        |
+| `sanitizer-build-and-test.yml` | push to main, manual            | Regression suite in an ASan-built PostgreSQL (`scripts/asan-check.sh`) |
+| `nightly-stress.yml`  | daily, manual                            | stress / wal_audit / replication, plain and under ASan |
 | `pgxn-release.yml`    | `v*` tag, manual                         | Upload the release to PGXN           |
 
 These are the GitHub workflows, which run on the GitHub mirror
@@ -298,17 +302,8 @@ If `ALTER EXTENSION pg_tre UPDATE` fails, verify:
    ```sql
    SELECT * FROM pg_extension_update_paths('pg_tre');
    ```
-4. The cluster has been restarted with the new `pg_tre.so`
-   loaded via `shared_preload_libraries`. The ALTER runs against
-   the binary already in memory; replacing the file alone does
-   not refresh the postmaster's mapped copy.
-
-### Cluster won't start after `make install`
-
-`shared_preload_libraries = 'pg_tre'` requires the new `.so` to
-be ABI-compatible with the postmaster's existing state. Stop the
-postmaster fully (`pg_ctl stop`), then start it (`pg_ctl start`).
-A `pg_ctl restart` may not free the old shared-memory segment;
-if `pg_ctl start` fails with "pre-existing shared memory block
-... is still in use", `ipcrm -m <id>` the stale segment from the
-log message and retry.
+4. The session started after the new `pg_tre.so` was installed.  A
+   session that already loaded the old library keeps using it, so
+   reconnect.  Since 4.0.0 pg_tre does not need
+   `shared_preload_libraries`; a server that still lists it there
+   needs a restart to load the new library.
