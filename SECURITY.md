@@ -37,9 +37,10 @@ server. When deploying:
   `pg_tre.compile_timeout_ms` bounds the wall-clock time spent
   compiling a single pattern (enforced since 1.5.6; see below).
 - Keep PostgreSQL and pg_tre updated to the latest versions.
-- Run with `wal_consistency_checking = 'pg_tre'` enabled in
-  pre-production environments to catch any custom-rmgr WAL
-  redo bugs before they hit production standbys.
+- Run with `wal_consistency_checking = 'all'` enabled in
+  pre-production environments to catch any WAL replay bugs
+  before they hit production standbys.  (Since 4.0.0 the value
+  `'pg_tre'` is invalid and stops the server from starting.)
 
 ## Known Sharp Edges
 
