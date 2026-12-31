@@ -19,6 +19,8 @@ typedef struct TreMatchResult
     int match_start;    /* byte offset of match start */
     int match_end;      /* byte offset of match end */
     int timed_out;      /* 1 if the progress hook aborted the match */
+    int error;          /* TRE error code if the match could not run, or 0 */
+    int unsupported;    /* 1 if error is: back-reference in a fuzzy match */
 } TreMatchResult;
 
 /*

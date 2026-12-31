@@ -261,6 +261,11 @@ tre_do_match(void *compiled, const char *str, int str_len,
             result.match_end   = -1;
         }
     }
+    else if (ret != REG_NOMATCH)
+    {
+        result.error = ret;
+        result.unsupported = (ret == REG_BADPAT);
+    }
 
     return result;
 }

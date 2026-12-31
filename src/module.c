@@ -427,7 +427,7 @@ pg_tre_check_compile_timeout(void)
 }
 
 /*
- * Turn a timed-out match result into an error.  Call immediately after
+ * Turn a timed-out or failed match into an error.  Call immediately after
  * each tre_do_match() while the deadline is armed.
  */
 void
@@ -441,6 +441,23 @@ pg_tre_check_match_timeout(const TreMatchResult *r)
                         pg_tre_match_timeout_ms),
                  errhint("Simplify the pattern, reduce max_cost, or raise "
                          "pg_tre.match_timeout_ms for trusted callers.")));
+
+    /*
+     * The matcher gave up, which is not the same as no match.  The one
+     * pattern error that compiling does not catch is a back-reference in an
+     * approximate match.
+     */
+    if (r != NULL && r->unsupported)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_tre: back-references are not supported in "
+                        "approximate matches"),
+                 errhint("Use max_cost 0 with this pattern.")));
+    if (r != NULL && r->error != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_OUT_OF_MEMORY),
+                 errmsg("pg_tre: regex match failed: %s",
+                        tre_errmsg(r->error))));
 }
 
 /*

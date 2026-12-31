@@ -111,6 +111,10 @@ SELECT tre_amatch('\x61626162c328'::bytea::text, '(ab)\1', 0) AS br_invalid_tail
        tre_amatch('\x61626162c3'::bytea::text, '(ab)\1', 0) AS br_truncated_tail;
 ROLLBACK;
 
+-- TRE cannot run a back-reference in an approximate match.  Say so; "no
+-- match" would be a wrong answer.
+SELECT tre_amatch('abab', '(ab)\1', 1) AS fuzzy_backref;
+
 -- Edit budgets at the extremes: negative means "exact", INT_MAX is not
 -- clamped.
 SELECT tre_amatch('ab', 'ab', -1) AS negative_k,
