@@ -164,10 +164,19 @@ SELECT ob_agree($$SELECT id, lower(s) <@> tre_pattern('needle timeout', 1) AS d
   FROM ob_u WHERE lower(s) %~~ tre_pattern('needle', 0)
   ORDER BY lower(s) <@> tre_pattern('needle timeout', 1)$$);
 
+-- A partial index: its expression fails on the rows it leaves out.
+CREATE TABLE ob_j (id int, kind text, s text);
+INSERT INTO ob_j VALUES (1, 'json', '{"a": "Needle timeout"}'),
+    (2, 'json', '{"a": "Needle timxout"}'), (3, 'text', 'Needle, not json');
+CREATE INDEX ob_j_a ON ob_j USING tre ((s::jsonb ->> 'a')) WHERE kind = 'json';
+SELECT ob_agree($$SELECT id, (s::jsonb ->> 'a') <@> tre_pattern('timeout', 1) AS d
+  FROM ob_j WHERE kind = 'json' AND (s::jsonb ->> 'a') ILIKE '%needle%'
+  ORDER BY (s::jsonb ->> 'a') <@> tre_pattern('timeout', 1)$$);
+
 -- A pattern stored in a table has a short varlena header.
 CREATE TABLE ob_p AS SELECT tre_pattern('timeout', 2) AS p;
 SELECT 'Needle timxout' <@> p AS stored_pattern FROM ob_p;
-DROP TABLE ob_u, ob_p;
+DROP TABLE ob_u, ob_p, ob_j;
 DROP FUNCTION ob_agree(text);
 
 -- Cleanup

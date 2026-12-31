@@ -1147,6 +1147,7 @@ typedef struct KnnState
     IndexInfo  *index_info;
     EState     *estate;
     TupleTableSlot *slot;   /* the row, stored by the caller */
+    ExprState  *predicate;  /* of a partial index, or NULL */
 } KnnState;
 
 /*
@@ -1287,6 +1288,19 @@ knn_scan_heap(IndexScanDesc scan, TreScanState *st, KnnState *ks,
         CHECK_FOR_INTERRUPTS();
 
         /*
+         * The index expression need not be computable for a row that a
+         * partial index leaves out.
+         */
+        if (ks->nkeys > 0)
+        {
+            ExecStoreBufferHeapTuple(htup, ks->slot, hscan->rs_cbuf);
+            ResetPerTupleExprContext(ks->estate);
+            GetPerTupleExprContext(ks->estate)->ecxt_scantuple = ks->slot;
+            if (!ExecQual(ks->predicate, GetPerTupleExprContext(ks->estate)))
+                continue;
+        }
+
+        /*
          * Translate a heap-only tuple to its HOT chain root, which is
          * the only TID an index scan may hand the executor.  The root
          * map is (re)built per page; it is also rebuilt when a
@@ -1323,10 +1337,7 @@ knn_scan_heap(IndexScanDesc scan, TreScanState *st, KnnState *ks,
 
         e = knn_add_entry(st, cap, pg_tre_pack_tid(pk, &tid));
         if (ks->nkeys > 0)
-        {
-            ExecStoreBufferHeapTuple(htup, ks->slot, hscan->rs_cbuf);
             knn_distances(ks, e->dist);
-        }
     }
     if (ks->nkeys > 0)
         ExecClearTuple(ks->slot);
@@ -1391,6 +1402,7 @@ knn_build(IndexScanDesc scan, TreScanState *st)
     bool        always_true = false;
     int         cap = 64;
     KnnState   *ks;
+    volatile bool armed = false;
 
     if (!st->query_valid)
         ereport(ERROR,
@@ -1429,6 +1441,8 @@ knn_build(IndexScanDesc scan, TreScanState *st)
         ks->index_info = BuildIndexInfo(scan->indexRelation);
         ks->estate = CreateExecutorState();
         ks->slot = table_slot_create(heap, NULL);
+        ks->predicate = ExecPrepareQual(ks->index_info->ii_Predicate,
+                                        ks->estate);
     }
     st->knn_entry_size = MAXALIGN(offsetof(OrderEntry, dist) +
                                   sizeof(int32) * ks->nkeys);
@@ -1446,7 +1460,10 @@ knn_build(IndexScanDesc scan, TreScanState *st)
         knn_open_keys(scan, ks);
         result = tre_compute_candidate_sm(scan, st, &always_true);
         if (ks->nkeys > 0)
+        {
             pg_tre_arm_match_deadline(0);   /* one budget for the scan */
+            armed = true;
+        }
         if (always_true)
             knn_scan_heap(scan, st, ks, heap, &cap);
         else if (result != NULL)
@@ -1455,7 +1472,7 @@ knn_build(IndexScanDesc scan, TreScanState *st)
     }
     PG_FINALLY();
     {
-        if (ks->nkeys > 0)
+        if (armed)
             pg_tre_disarm_match_deadline();
         for (int i = 0; i < ks->nkeys; i++)
             if (ks->keys[i].compiled != NULL)
