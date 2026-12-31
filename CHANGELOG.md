@@ -6,6 +6,56 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+**No on-disk change.**  REINDEX is needed only for an index that already
+lost rows to one of the two merge bugs marked below.
+
+### Fixed: crashes
+
+- **A NULL pattern crashed the server** when the planner could not remove
+  it: `s LIKE ANY (ARRAY['%x%', NULL])`, a NULL join key, or a NULL
+  parameter of a generic plan.  Such a scan returns no rows now.
+- **A very long pattern with an edit budget crashed the server**, for
+  example `s %~~ tre_pattern(repeat('a', 500000), 1)`.  Any role that can
+  query an indexed column could do this.  It raises "stack depth limit
+  exceeded" now.  Reported and fixed by Yehia Saleh.
+
+### Fixed: wrong results
+
+- **A query that overlapped a VACUUM could return no rows.**  If VACUUM
+  had just emptied two neighbouring pages of a posting, a scan already on
+  its way to them discarded the whole posting.
+- **A damaged posting was read as "no rows have this trigram".**  Queries
+  missed rows without an error, and a pending-list merge then rewrote the
+  posting without them (REINDEX if you suspect this).  Damage raises an
+  error with a REINDEX hint now, in scans, merges and VACUUM.
+- **VACUUM lost rows when more than 127 runs had built up**, which needs
+  `pg_tre.flush_to_run = on` (off by default) and a small
+  `pending_list_limit`.  REINDEX an index used that way.
+- **`ORDER BY col <@> pattern` through the index** left out rows updated
+  since the index was built and rows the ORDER BY pattern does not match
+  (they sort last, with a NULL distance), ignored a second `<@>` sort key,
+  and failed on an index over an expression.
+- **`<@>` ignored a pattern's edit weights** and failed on a pattern read
+  from a table column.  Distances for patterns built with weights change.
+- **With `pg_tre.flush_to_run`, short fuzzy patterns missed rows** in
+  single-byte encodings.
+- **A back-reference in a fuzzy pattern matched nothing**, silently.  TRE
+  does not support that, so it is an error now.  With `max_cost` 0
+  back-references work as before.
+- `s ~ 'ab[cd]'` failed with "out of memory" after every matching row had
+  been deleted and vacuumed.
+- `pg_tre_upgrade_index()` failed on indexes built by 3.2.0 through 4.3.1.
+  Reported and fixed by Yehia Saleh.
+
+### Changed
+
+- sparsemap allocates in PostgreSQL memory contexts, so a cancelled query
+  no longer leaks its bitmaps until the session ends.
+- CI runs every TAP test, reads its sources from the GitHub mirrors, and
+  no longer depends on a macOS runner to publish a release.
+
 ## [4.6.8] - 2026-12-31 - Fix: false corruption error on indexes built before 3.0.0; sparsemap 5.10.0
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.7 with
