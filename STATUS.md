@@ -1,8 +1,15 @@
 # pg_tre status
 
-Released: **4.6.7** (2026-12).  See
+Released: **4.6.8** (2026-12).  See
 `CHANGELOG.md` for full release notes and `doc/design.md` for the
 architecture this file tracks against.
+
+4.6.8 fixes a false corruption error: since 4.1.0, an index built by
+pg_tre 1.6.0 through 2.x raised "corrupt inline sparsemap" for any query
+on a rare trigram, because the check took the per-row data those releases
+stored after a small posting for damage.  It also vendors sparsemap
+5.10.0, a tagged release that contains the snapshot 4.6.7 shipped.  No
+on-disk change, no REINDEX.
 
 4.6.7 makes PostgreSQL 19 a first-class target everywhere it was a
 special case: the Nix flake builds `pg17`, `pg18` and `pg19` from one

@@ -228,6 +228,7 @@ restart:
 | 4.6.4   | 4.6.5   | ✅ Yes       | No on-disk change, no REINDEX either way. Nix flake gains a pg19 output (PostgreSQL 19.0). No extension code change |
 | 4.6.5   | 4.6.6   | ✅ Yes       | No on-disk change, no REINDEX either way. Fixes a wrong-answer bug: the index dropped rows for a character class under a repetition. The fix applies at query time |
 | 4.6.6   | 4.6.7   | ✅ Yes       | No on-disk change, no REINDEX either way. PostgreSQL 19 is a first-class target in the flake and CI; vendored sparsemap is a pre-release snapshot (5.9.0 plus three fixes). No pg_tre source change |
+| 4.6.7   | 4.6.8   | ✅ Yes       | No on-disk change, no REINDEX either way. Fixes a false "corrupt inline sparsemap" error on indexes built by 1.6.0 through 2.x. Vendored sparsemap is 5.10.0 |
 
 When releasing a version with breaking changes:
 

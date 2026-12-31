@@ -6,6 +6,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [4.6.8] - 2026-12-31 - Fix: false corruption error on indexes built before 3.0.0; sparsemap 5.10.0
+
+**No on-disk change; no REINDEX either way.**  Upgrade from 4.6.7 with
+`ALTER EXTENSION pg_tre UPDATE`; the fix takes effect for every query
+against an existing index.
+
+### Fixed
+
+- **An index built by pg_tre 1.6.0 through 2.x raised a false corruption
+  error after an upgrade to 4.1.0 or later:** `ERROR: pg_tre: corrupt
+  inline sparsemap in posting for this trigram`.  Those releases stored
+  extra per-row data after a small posting, and the corruption check
+  added in 4.1.0 took it for damage.  The planner reads small postings to
+  estimate selectivity, so any query on a rare trigram failed, including
+  one that would have used a sequential scan, and so did
+  `pg_tre_index_check()`.  The index was healthy; `REINDEX` cleared the
+  error because later releases do not write that data.  The check now
+  accepts it when it parses as exactly one entry per row, and only on an
+  index with the old TID packing.  Indexes built by 3.0.0 or later were
+  not affected.
+- **VACUUM opens a copy of a posting, not the page itself.**  sparsemap
+  writes to the buffer it opens when it rejects the bytes, and since
+  5.10.0 also when it modernizes an old encoding, which on a shared page
+  would be a change that WAL does not record.
+
+### Changed
+
+- **Vendored sparsemap is 5.10.0, a tagged release again.**  It contains
+  the pre-release snapshot that 4.6.7 shipped.  Beyond that snapshot, a
+  failed call now leaves the map as it was, and the loader converts
+  encodings that sparsemap 5.2.0 and earlier could write into the current
+  form.  pg_tre's checks allow for that conversion.  pg_tre calls none of
+  the functions whose wrong answers 5.10.0 fixes, nor the set
+  cardinalities it speeds up, so expect no change in query speed.  No
+  wire-format change and no struct size change.
+- The upgrade tests query a rare trigram as well as a common one.  They
+  had missed the error above because a common trigram's posting is stored
+  differently.
+
 ## [4.6.7] - 2026-12-06 - PostgreSQL 19 across the flake and CI; sparsemap fixes
 
 **No on-disk change; no REINDEX either way.**  Upgrade from 4.6.6 with
