@@ -10,6 +10,13 @@ on:
   # API and do NOT fire `push` events, so on:push never triggers here.
   workflow_dispatch:
 
+# Read vendor/lime (submodule and flake input) from its GitHub mirror, so a
+# Codeberg outage does not fail the run.  Both are pinned by commit hash.
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: url.https://github.com/gburd/.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/gregburd/
+
 jobs:
   build-and-test:
     name: build PG${{ matrix.pg }} / ${{ matrix.cc }} / ${{ matrix.os }}

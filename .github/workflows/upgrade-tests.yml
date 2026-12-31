@@ -18,6 +18,13 @@ on:
     # Weekly on Sundays at 02:00 UTC.
     - cron: '0 2 * * 0'
 
+# Read vendor/lime and the old release tags from their GitHub mirrors, so a
+# Codeberg outage does not fail the run.
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: url.https://github.com/gburd/.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/gregburd/
+
 jobs:
   test-upgrades:
     runs-on: ubuntu-24.04

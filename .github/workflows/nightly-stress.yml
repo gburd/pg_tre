@@ -14,6 +14,10 @@ on:
 
 env:
   ITERATIONS: ${{ github.event.inputs.iterations || '50' }}
+  # Read vendor/lime from its GitHub mirror; see ci.yml.
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: url.https://github.com/gburd/.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/gregburd/
 
 jobs:
   nightly-stress:
