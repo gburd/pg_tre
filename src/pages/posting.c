@@ -498,7 +498,9 @@ pg_tre_posting_build_begin_sized(Relation index, uint64 trigram_hash,
     b->max_tid      = 0;
     b->n_tids       = 0;
 
-    b->tids         = (uint64 *) palloc(initial_cap * sizeof(uint64));
+    b->tids         = (uint64 *)
+        MemoryContextAllocHuge(CurrentMemoryContext,
+                               (Size) initial_cap * sizeof(uint64));
     b->tids_alloced = initial_cap;
 
     return b;
@@ -528,7 +530,7 @@ pg_tre_posting_build_add(PgTrePostingBuilder *b, ItemPointer tid,
                     (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                      errmsg("pg_tre: posting builder TID array too large")));
         b->tids_alloced *= 2;
-        b->tids = (uint64 *) repalloc(b->tids,
+        b->tids = (uint64 *) repalloc_huge(b->tids,
                       (Size) b->tids_alloced * sizeof(uint64));
     }
     b->tids[b->n_tids] = packed;

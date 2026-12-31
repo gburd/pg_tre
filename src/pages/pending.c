@@ -24,6 +24,7 @@
 
 #include "postgres.h"
 
+#include <limits.h>
 #include <string.h>
 
 #include "access/generic_xlog.h"
@@ -670,6 +671,26 @@ merge_find(MergeCtx *mc, uint64 h, bool create)
 }
 
 /*
+ * Append a TID to an entry.  The array can pass palloc's 1 GB limit: folding
+ * every run brings all TIDs of a hot trigram together.
+ */
+static void
+merge_entry_add(MergeEntry *e, uint64 packed)
+{
+    if (e->n_tids >= e->tids_alloced)
+    {
+        if (e->tids_alloced > INT_MAX / 2)
+            ereport(ERROR,
+                    (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                     errmsg("pg_tre: too many rows for one trigram in a merge")));
+        e->tids_alloced *= 2;
+        e->tids = repalloc_huge(e->tids,
+                                (Size) e->tids_alloced * sizeof(uint64));
+    }
+    e->tids[e->n_tids++] = packed;
+}
+
+/*
  * Collect pending-list entries into the merge hash.
  */
 static void
@@ -683,14 +704,7 @@ collect_pending_cb(uint64 hash, ItemPointer tid, uint32 position, void *ctx)
     e = merge_find(mc, hash, true);
     packed = pg_tre_pack_tid(mc->packing, tid);
 
-    if (e->n_tids >= e->tids_alloced)
-    {
-        MemoryContext old = MemoryContextSwitchTo(mc->mcxt);
-        e->tids_alloced *= 2;
-        e->tids = repalloc(e->tids, e->tids_alloced * sizeof(uint64));
-        MemoryContextSwitchTo(old);
-    }
-    e->tids[e->n_tids++] = packed;
+    merge_entry_add(e, packed);
 }
 
 /*
@@ -1737,15 +1751,7 @@ collapse_fold_run(Relation index, BlockNumber root_upper,
         sm_cursor_t icur = SM_CURSOR_INIT;
         while ((idx = sm_next_member(sm, idx, &icur)) != SM_IDX_MAX)
         {
-            if (me->n_tids >= me->tids_alloced)
-            {
-                MemoryContext o = MemoryContextSwitchTo(mc->mcxt);
-                me->tids_alloced *= 2;
-                me->tids = repalloc(me->tids,
-                                    me->tids_alloced * sizeof(uint64));
-                MemoryContextSwitchTo(o);
-            }
-            me->tids[me->n_tids++] = idx;
+            merge_entry_add(me, idx);
         }
         }
         sm_free(sm);
