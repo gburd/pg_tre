@@ -641,12 +641,8 @@ Packaging templates for Debian (`debian/`), RPM
 
 ## Status and roadmap
 
-See [STATUS.md](STATUS.md) for the release-state tracker.
-Current state is **3.1.0** — production release adding the KNN
-`ORDER BY <@>` mark/restore callbacks, real opclass validation
-(`amvalidate`), edit-distance recheck that honors per-pattern edit
-costs, and UTF-8-correct approximate (k>0) matching over multibyte
-text (on-disk format v9, backward-readable to v6).
+See [STATUS.md](STATUS.md) for the current release and what it
+contains.
 
 - **Feature-complete**: build (serial and **parallel**), scan,
   incremental writes, crash recovery (single-node), approximate
@@ -656,10 +652,11 @@ text (on-disk format v9, backward-readable to v6).
 - **Correctness gates**: differential regression suite (index
   vs. seq-scan ground truth) plus a TAP harness for concurrency,
   streaming replication, and crash recovery in `tap/`.
-- **On-disk format**: v9 (min readable v6).  Indexes built by
+- **On-disk format**: v11 (min readable v6).  Indexes built by
   pg_tre < 1.6 (below v6) need REINDEX after upgrade;
-  `pg_tre_upgrade_index()` does an in-place, no-REINDEX bump from
-  any v6–v8 index to v9.
+  `pg_tre_upgrade_index()` marks the pages of a v6 to v10 index as
+  v11 in place.  Only REINDEX adds the SuRF prefilter and the dense
+  TID packing that newer versions build.
 - **Parallel builds**: `CREATE INDEX` (and `CREATE INDEX
   CONCURRENTLY`) use parallel workers by default
   (`pg_tre.enable_parallel_build`, bounded by
