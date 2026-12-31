@@ -97,44 +97,25 @@ Expected result: all tests report `ok`.
 
 ## Running TAP Tests
 
-### v1.0.0-final Blocker Tests (tap/)
-
-These are the production-ready tests that close the v1.0.0-final blockers:
-
 ```bash
-PG_CONFIG=~/.pgrx/18.3/pgrx-install/bin/pg_config make tap
+PG_CONFIG=/path/to/pg_config make tap
 ```
 
-This runs:
+This runs every `tap/*.pl`:
 
-1. **tap/concurrency.pl** — Concurrent writers + readers + vacuumer
-   - 8 writer processes inserting random rows for 30 seconds
-   - 4 reader processes comparing index vs seq-scan continuously
-   - 1 vacuumer process running VACUUM every 5 seconds
-   - Final differential check: 10 patterns, index == seq-scan
-   - **Closes blocker**: Concurrency TAP test
+| Test | Coverage |
+|------|----------|
+| `build_memory.pl` | `CREATE INDEX` memory does not grow with the size of toasted text (Linux only) |
+| `concurrency.pl` | 4 writers, 2 readers, and a vacuumer for 15 seconds, then index vs. seq scan |
+| `crash_recovery.pl` | 2 cycles of `kill -9` under write load, then index vs. seq scan after WAL replay |
+| `fsm_stale.pl` | INSERT does not hang on a stale free space map after a crash (needs `pg_freespacemap`) |
+| `pending_limit.pl` | `pending_list_limit` merges under concurrent writers, readers, and VACUUM |
+| `replication.pl` | A streaming standby answers like its primary, before and after promotion |
+| `scan_cancel.pl` | A cancelled pending-list scan does not crash the backend |
+| `sm_short_len.pl` | A corrupt posting length raises an error instead of an over-read (needs `pageinspect`) |
+| `unlogged_crash.pl` | An UNLOGGED index is usable after crash recovery |
 
-2. **tap/replication.pl** — Streaming replication and replica promotion
-   - Creates primary + streaming replica
-   - Applies 100K random insert/update/delete operations
-   - Waits for replica catchup
-   - Verifies bit-exact result equality for 10 patterns
-   - Promotes replica and re-verifies
-   - **Closes blocker**: Streaming replication TAP test
-
-3. **tap/crash_recovery.pl** — WAL replay correctness under kill -9
-   - Starts continuous background writer
-   - After 10 seconds, kills postmaster with -9
-   - Restarts and verifies WAL replay via differential check
-   - Repeats cycle 3 times to catch compounding corruption
-   - **Closes blocker**: Crash-recovery-under-load TAP test
-
-### Expected Runtime
-
-All three TAP tests complete in **< 5 minutes** total on a developer laptop:
-- `concurrency.pl`: ~35 seconds (30s load + 5s checks)
-- `replication.pl`: ~90 seconds (100K ops in batches + catchup)
-- `crash_recovery.pl`: ~45 seconds (3 cycles × 10s load + 5s recovery)
+Together they take 4 to 5 minutes.
 
 ### Phase 7 Tests (test/t/)
 
@@ -160,7 +141,7 @@ This script runs:
 1. Clean build with warning check
 2. Installation
 3. All regression tests
-4. All TAP tests (tap/)
+4. All TAP tests (tap/), only with `RELEASE_CHECK_TAP=1`
 5. Quick benchmark smoke test
 6. Git artifact check
 
@@ -222,15 +203,19 @@ This indicates a correctness bug in the index. The test output will show which p
 
 ## Continuous Integration
 
-The GitHub Actions CI matrix (`.github/workflows/ci.yml`) runs all tests on every push:
-- Ubuntu 22.04 with PostgreSQL 18 from apt
-- Regression tests via `make installcheck`
-- TAP tests via `make tap`
+The workflows run on the GitHub mirror:
+
+- `ci.yml`, `build-and-test`: `scripts/run-regress.sh` on PostgreSQL 17, 18,
+  and 19, built with gcc and clang.
+- `ci.yml`, `nix-clang-tap`: every `tap/*.pl` on PostgreSQL 17, 18, and 19,
+  against the extension the flake builds.
+- `nightly-stress.yml`: the shell tests, and `tap/crash_recovery.pl` against
+  the PGDG PostgreSQL 18 server.
 
 ## Performance Notes
 
 - Regression tests run in **< 10 seconds** (single psql session, small fixtures)
-- TAP tests run in **< 5 minutes** (parallel test instances, larger workloads)
+- TAP tests take 4 to 5 minutes
 - Use `make localcheck` for quick iteration during development
 - Use `scripts/release-check.sh` for full gate before commits
 
@@ -250,10 +235,3 @@ The GitHub Actions CI matrix (`.github/workflows/ci.yml`) runs all tests on ever
 | UTF-8 | ✓ | | 1 |
 | Bloom filters | ✓ | | 1 |
 | DNF correctness | ✓ | | 1 |
-
-Total: **10 regression tests**, **3 TAP tests** (v1.0.0-final blockers), **5 Phase 7 TAP tests** (blocked).
-
----
-
-Last updated: 2025-05-13
-Status: v1.0.0-final blocker tests COMPLETE

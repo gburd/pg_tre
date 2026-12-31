@@ -133,8 +133,8 @@ jobs:
           export PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH
           perl -MIPC::Run -e1 2>/dev/null || sudo apt-get install -y libipc-run-perl
           # Replicate the env the Makefile 'tap' target sets, but run
-          # ONLY crash_recovery.pl (the Phase B1.3 gate) -- the other
-          # tap/*.pl are heavyweight and covered elsewhere.
+          # only crash_recovery.pl, against the PGDG server.  ci.yml's
+          # nix-clang-tap job runs every tap/*.pl against the flake build.
           export PERL5LIB="$($PG_CONFIG --pkglibdir)/pgxs/src/test/perl"
           export PG_REGRESS="$($PG_CONFIG --pkglibdir)/pgxs/src/test/regress/pg_regress"
           export TMPDIR=/tmp/pg_tre_tap_tmp

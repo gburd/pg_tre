@@ -173,13 +173,14 @@ jobs:
     # read clobbered setjmp locals in PG_CATCH, and only clang turned that
     # into "free(): invalid pointer" (gcc and the plain clang -O2 PGXS build
     # keep the locals in memory, so build-and-test above never saw it).
-    # Run the gating TAP test against exactly what `nix build .#pgNN`
-    # ships, for every PostgreSQL major the flake builds.  .#pgNN-server is
+    # Run every tap/*.pl against exactly what `nix build .#pgNN` ships, for
+    # every PostgreSQL major the flake builds.  .#pgNN-server is
     # the flake's matching server with that extension installed
     # (nixpkgs withPackages), so no extension_control_path is needed --
     # PostgreSQL 17 does not have that setting.
-    name: nix .#pg${{ matrix.pg }} (clang LTO) / scan_cancel TAP
+    name: nix .#pg${{ matrix.pg }} (clang LTO) / TAP
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -189,7 +190,7 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@main
       - name: Install TAP deps
         run: sudo apt-get update && sudo apt-get install -y libipc-run-perl
-      - name: scan_cancel.pl against the flake build
+      - name: tap/*.pl against the flake build
         run: |
           set -euo pipefail
           PG=$(nix build --no-link --print-out-paths .#pg${{ matrix.pg }}-server)
@@ -203,7 +204,7 @@ jobs:
           TEMP_CONFIG="$T/tre.conf" PATH="$PG/bin:$PGC/bin:$PATH" \
             PERL5LIB="$T/src/test/perl" \
             PG_REGRESS="$PGDEV/lib/pgxs/src/test/regress/pg_regress" \
-            TMPDIR=/tmp prove -v tap/scan_cancel.pl
+            TMPDIR=/tmp prove --timer -v tap/*.pl
 
   lint-docs:
     name: lint & validate

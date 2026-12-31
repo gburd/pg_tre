@@ -538,10 +538,10 @@ tapcheck:
 	PG_CONFIG='$(PG_CONFIG)' PERL5LIB='$(shell $(PG_CONFIG) --libdir)/perl5' \
 		prove -v test/t/*.pl
 
-# TAP tests for v1.0.0-final blockers: concurrency, replication, crash recovery.
-# These are the production-ready tests that gate the v1.0.0 release.
+# TAP tests in tap/; doc/testing.md lists them.  CI runs them against the flake
+# build (ci.yml, nix-clang-tap).
 tap:
-	@echo "Running TAP tests (concurrency, replication, crash_recovery)..."
+	@echo "Running TAP tests (tap/*.pl)..."
 	@if ! command -v prove >/dev/null 2>&1; then \
 		echo "ERROR: prove not found. Install Test::More and Test::Harness."; \
 		exit 1; \

@@ -40,8 +40,8 @@ if grep -q "^FAIL" /tmp/pg_tre_check.log; then
     exit 1
 fi
 
-echo "==> TAP tests (concurrency, replication, crash_recovery)"
-# TAP tests take 2+ minutes each; opt in with RELEASE_CHECK_TAP=1.
+echo "==> TAP tests (tap/*.pl)"
+# TAP tests take 4 to 5 minutes; opt in with RELEASE_CHECK_TAP=1.
 # CI runs them via .github/workflows/ci.yml unconditionally; this
 # script is for local pre-tag verification and defaults to fast.
 if [ "${RELEASE_CHECK_TAP:-0}" = "1" ] && command -v prove >/dev/null 2>&1; then
@@ -60,7 +60,7 @@ if [ "${RELEASE_CHECK_TAP:-0}" = "1" ] && command -v prove >/dev/null 2>&1; then
         fi
     fi
 else
-    echo "    Skipped (set RELEASE_CHECK_TAP=1 to run; takes ~6 min)"
+    echo "    Skipped (set RELEASE_CHECK_TAP=1 to run; takes ~5 min)"
 fi
 
 echo "==> Core benchmark (quick)"
