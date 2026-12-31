@@ -17,6 +17,12 @@ env:
   GIT_CONFIG_KEY_0: url.https://github.com/gburd/.insteadOf
   GIT_CONFIG_VALUE_0: https://codeberg.org/gregburd/
 
+# A newer run on the same branch or pull request replaces the one in progress.
+# A tag run publishes the release, so let it finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   build-and-test:
     name: build PG${{ matrix.pg }} / ${{ matrix.cc }} / ${{ matrix.os }}
