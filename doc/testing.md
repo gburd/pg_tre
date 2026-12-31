@@ -190,9 +190,12 @@ This indicates a correctness bug in the index. The test output will show which p
 ### Adding a Regression Test
 
 1. Create `test/sql/my_test.sql`
-2. Run it to generate `test/expected/my_test.out`
-3. Add `my_test` to `REGRESS` in the Makefile
-4. Run `make localcheck` to verify
+2. Run `scripts/run-regress.sh my_test`.  It fails because there is no expected
+   file yet, and leaves the output in `test/results/my_test.out`
+3. Check that output, then copy it to `test/expected/my_test.out`
+4. Add `my_test` to `REGRESS` in the Makefile and to the test list in
+   `scripts/run-regress.sh`
+5. Run `make localcheck` to verify
 
 ### Adding a TAP Test
 

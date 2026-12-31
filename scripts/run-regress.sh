@@ -44,10 +44,8 @@ for t in "${TESTS[@]}"; do
     "$PSQL" -d "$DBNAME" -X -a -f "$sql" > "$actual" 2>&1 || true
 
     if [[ ! -f "$expected" ]]; then
-        echo "no expected file -- creating from current output: $expected"
-        cp "$actual" "$expected"
-        echo "ok  $t (generated expected)"
-        continue
+        echo "FAIL $t (no $expected; actual output is in $actual)"
+        fail=1; continue
     fi
 
     # Like pg_regress: test/expected/<t>_N.out are alternative outputs
