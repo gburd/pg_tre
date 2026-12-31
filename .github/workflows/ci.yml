@@ -24,21 +24,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitHub retired the macos-14 image; a job on that label fails at
-        # once with "configuration ... is not supported".
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         pg: ['17', '18', '19']
         cc: [gcc, clang]
-        exclude:
-          - os: macos-15
-            cc: gcc
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Install build deps (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Install build deps
         run: |
           # PG 17/18/19 are not in the default Ubuntu repos; add PGDG
           # (apt.postgresql.org) before installing the versioned packages.
@@ -54,12 +48,6 @@ jobs:
           sudo apt-get install -y \
               postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}
 
-      - name: Install build deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install autoconf automake libtool gettext m4 postgresql@${{ matrix.pg }}
-          echo "/opt/homebrew/opt/postgresql@${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
-
       - name: Build
         env:
           CC: ${{ matrix.cc }}
@@ -68,27 +56,13 @@ jobs:
         # The same -Wno-* knobs are needed because PG headers and pgxs's
         # default flags trip GCC false positives that we don't want to fix.
         run: |
-          PG_CFLAGS="-Werror -Wno-error=unused-parameter"
-          # pgxs injects -fexcess-precision=standard (a GCC flag) into
-          # CFLAGS; Apple/LLVM clang on macOS doesn't accept it and emits
-          # -Wignored-optimization-argument, which -Werror would promote to
-          # a hard error.  Demote just that one warning on macOS.
-          if [ "$RUNNER_OS" = "macOS" ]; then
-              # pgxs injects -fexcess-precision=standard (a GCC optimization
-              # flag) and PG17's -Wno-cast-function-type-strict (a GCC warning
-              # flag) into CFLAGS. Apple/LLVM clang doesn't recognize either:
-              # the former emits -Wignored-optimization-argument, the latter
-              # -Wunknown-warning-option. -Werror would promote both to hard
-              # errors, so demote just those two on macOS.
-              PG_CFLAGS="$PG_CFLAGS -Wno-error=ignored-optimization-argument -Wno-error=unknown-warning-option"
-          fi
-          PG_CONFIG=$(which pg_config) make PG_CFLAGS="$PG_CFLAGS"
+          PG_CONFIG=$(which pg_config) make \
+              PG_CFLAGS="-Werror -Wno-error=unused-parameter"
 
       - name: Install
         run: sudo PG_CONFIG=$(which pg_config) make install
 
-      - name: Start PostgreSQL (Linux)
-        if: runner.os == 'Linux'
+      - name: Start PostgreSQL
         run: |
           # The runner image ships a default cluster (often a different
           # PG major) that already binds port 5432, so pg_createcluster
@@ -122,15 +96,13 @@ jobs:
           PGPORT: "5432"
 
       - name: Run regression tests (3x for flake detection)
-        # Linux only.  The regression suite now runs on BOTH PG17 and
-        # PG18: the version-sensitive tests were made version-robust
+        # The suite runs on every PG major: the version-sensitive tests
+        # were made version-robust
         # (build-progress NOTICEs suppressed; exact EXPLAIN plan-shape
         # assertions replaced with single-token "uses index?" probes via
         # EXPLAIN FORMAT JSON), so the expected files no longer depend
         # on PG-major-specific trigram/posting counts or planner cost
-        # choices.  macOS legs validate build portability only (no
-        # server is started there).
-        if: runner.os == 'Linux'
+        # choices.
         env:
           PGPORT: "5432"
         run: |
@@ -152,7 +124,6 @@ jobs:
         # encoded whichever the author's cluster had.  Run the suite again
         # in an explicitly C.UTF-8 database so both are always covered;
         # the expected files are identical for the two.
-        if: runner.os == 'Linux'
         env:
           PGPORT: "5432"
         run: |
@@ -166,6 +137,41 @@ jobs:
           name: regression-${{ matrix.os }}-${{ matrix.cc }}-pg${{ matrix.pg }}
           path: test/results/
           retention-days: 14
+
+  build-macos:
+    # Build portability only: no server is started.  Separate from
+    # build-and-test so that release-artifacts does not wait for a macOS
+    # runner, which GitHub sometimes never assigns.
+    name: build PG${{ matrix.pg }} / clang / macos-15
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['17', '18', '19']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install build deps
+        run: |
+          brew install autoconf automake libtool gettext m4 postgresql@${{ matrix.pg }}
+          echo "/opt/homebrew/opt/postgresql@${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        env:
+          CC: clang
+        # pgxs injects -fexcess-precision=standard (a GCC optimization flag)
+        # and PG17's -Wno-cast-function-type-strict (a GCC warning flag) into
+        # CFLAGS.  Apple clang recognizes neither and warns, which -Werror
+        # would turn into errors, so demote those two warnings.
+        run: |
+          PG_CONFIG=$(which pg_config) make \
+              PG_CFLAGS="-Werror -Wno-error=unused-parameter -Wno-error=ignored-optimization-argument -Wno-error=unknown-warning-option"
+
+      - name: Install
+        run: sudo PG_CONFIG=$(which pg_config) make install
 
   nix-clang-tap:
     # The shipped artefact is the flake build (clang -O2 + LTO).  An ERROR
@@ -413,6 +419,7 @@ jobs:
     name: build release tarball
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
+    # build-macos is left out on purpose; see that job.
     needs: [build-and-test, lint-docs]
     # Allow the GITHUB_TOKEN to create a GitHub Release.  The default
     # token is read-only; without this the publish step 403s with
