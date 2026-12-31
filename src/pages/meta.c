@@ -169,13 +169,14 @@ pg_tre_build_empty(Relation index)
 }
 
 /*
- * Per-index cache of the meta page's tid_packing in rd_amcache.  The packing
- * is fixed for the life of a relfilenode, and a new relfilenode means a
- * relcache rebuild, which frees rd_amcache.
+ * Per-index cache, in rd_amcache, of meta page fields that are fixed for the
+ * life of a relfilenode.  A new relfilenode means a relcache rebuild, which
+ * frees rd_amcache.
  */
 typedef struct PgTreAmCache
 {
     PgTreTidPacking tid_packing;
+    uint16      bloom_tuple_bits;
 } PgTreAmCache;
 
 void
@@ -185,6 +186,8 @@ pg_tre_tid_packing_set(Relation index, PgTreTidPacking packing)
         index->rd_amcache = MemoryContextAllocZero(index->rd_indexcxt,
                                                    sizeof(PgTreAmCache));
     ((PgTreAmCache *) index->rd_amcache)->tid_packing = packing;
+    ((PgTreAmCache *) index->rd_amcache)->bloom_tuple_bits =
+        PG_TRE_BLOOM_TUPLE_BITS;
 }
 
 PgTreTidPacking
@@ -206,6 +209,7 @@ pg_tre_tid_packing(Relation index)
         PgTreMetaPage meta = PgTreMetaPageGet(BufferGetPage(buf));
         uint32      magic = meta->magic;
         uint32      packing = meta->tid_packing;
+        uint16      bloom_bits = meta->bloom_tuple_m_bits;
 
         ReleaseBuffer(buf);
         if (magic != PG_TRE_META_MAGIC)
@@ -220,8 +224,16 @@ pg_tre_tid_packing(Relation index)
                             packing, RelationGetRelationName(index)),
                      errhint("REINDEX the index.")));
         pg_tre_tid_packing_set(index, (PgTreTidPacking) packing);
+        ((PgTreAmCache *) index->rd_amcache)->bloom_tuple_bits = bloom_bits;
     }
     return ((PgTreAmCache *) index->rd_amcache)->tid_packing;
+}
+
+Size
+pg_tre_payload_bloom_bytes(Relation index)
+{
+    (void) pg_tre_tid_packing(index);   /* fills the cache */
+    return (((PgTreAmCache *) index->rd_amcache)->bloom_tuple_bits + 7) / 8;
 }
 
 /*

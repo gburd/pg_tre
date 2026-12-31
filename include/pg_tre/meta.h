@@ -34,6 +34,12 @@ extern PgTreTidPacking pg_tre_tid_packing(Relation index);
 extern void pg_tre_tid_packing_set(Relation index, PgTreTidPacking packing);
 
 /*
+ * Size of the bloom in each pre-3.0 payload entry of this index.  It was a
+ * setting (pg_tre.bloom_tuple_bits) in the releases that wrote payloads.
+ */
+extern Size pg_tre_payload_bloom_bytes(Relation index);
+
+/*
  * Build an empty index: meta page (block 0) only.  Invoked by
  * ambuildempty.  Emits WAL record a generic WAL record if the index
  * is WAL-logged (standard nbtree pattern).

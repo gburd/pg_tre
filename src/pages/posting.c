@@ -168,10 +168,8 @@ posting_stored_sm_len(const uint8 *blob, Size n)
  * blob from a damaged one whose map ends early.
  */
 static bool
-posting_payload_valid(const uint8 *p, Size n, uint64 n_tids)
+posting_payload_valid(const uint8 *p, Size n, uint64 n_tids, Size bloom_bytes)
 {
-    Size    bloom_bytes = (PG_TRE_BLOOM_TUPLE_BITS + 7) / 8;
-
     for (; n_tids > 0; n_tids--)
     {
         uint16  n_pos;
@@ -196,7 +194,7 @@ posting_payload_valid(const uint8 *p, Size n, uint64 n_tids)
  * (4.4.0 or later) never does, so there the map must fill the blob.
  */
 static sm_t *
-posting_open_inline_sm(PgTreTidPacking pk, const uint8 *blob, Size n)
+posting_open_inline_sm(Relation index, const uint8 *blob, Size n)
 {
     Size    sm_len;
     sm_t   *sm;
@@ -206,9 +204,10 @@ posting_open_inline_sm(PgTreTidPacking pk, const uint8 *blob, Size n)
     sm = (sm_len > 0) ? posting_open_stored_sm(blob, sm_len) : NULL;
     if (sm == NULL ||
         (sm_len < n &&
-         (pk != PG_TRE_TID_LEGACY ||
+         (pg_tre_tid_packing(index) != PG_TRE_TID_LEGACY ||
           !posting_payload_valid(blob + sm_len, n - sm_len,
-                                 sm_cardinality(sm)))))
+                                 sm_cardinality(sm),
+                                 pg_tre_payload_bloom_bytes(index)))))
         ereport(ERROR,
                 (errcode(ERRCODE_DATA_CORRUPTED),
                  errmsg("pg_tre: corrupt inline sparsemap in posting "
@@ -1013,7 +1012,7 @@ pg_tre_posting_scan_next(PgTrePostingScan *s, sm_t **out,
     /* Inline case: serve exactly once. */
     if (s->inline_data != NULL && !s->served_inline)
     {
-        s->smap = posting_open_inline_sm(s->packing, s->inline_data,
+        s->smap = posting_open_inline_sm(s->index, s->inline_data,
                                          s->inline_bytes);
         s->served_inline = true;
         *out = s->smap;
@@ -1114,8 +1113,7 @@ pg_tre_posting_materialize(Relation index, BlockNumber root,
      * means a tombstoned slot, that is, no rows; damage raises an error.
      */
     if (inline_data != NULL)
-        return posting_open_inline_sm(pg_tre_tid_packing(index),
-                                      inline_data, inline_bytes);
+        return posting_open_inline_sm(index, inline_data, inline_bytes);
 
     /*
      * Coalesced entry (v8): inline_data is NULL but inline_bytes carries
@@ -1141,7 +1139,7 @@ pg_tre_posting_materialize(Relation index, BlockNumber root,
                                              &blob_len);
         if (blob == NULL)
             return NULL;
-        sm = posting_open_inline_sm(pg_tre_tid_packing(index), blob, blob_len);
+        sm = posting_open_inline_sm(index, blob, blob_len);
         pfree(blob);
         return sm;
     }
@@ -1275,7 +1273,7 @@ typedef struct PgTreVacUpperInternalEntry
  * receives the surviving count.
  */
 static uint64
-repack_inline_posting(PgTreTidPacking pk, const uint8 *in, Size in_bytes,
+repack_inline_posting(Relation index, const uint8 *in, Size in_bytes,
                       uint8 *out_buf, Size out_cap, Size *out_len,
                       IndexBulkDeleteCallback callback, void *callback_state,
                       uint64 *out_remaining,
@@ -1283,7 +1281,8 @@ repack_inline_posting(PgTreTidPacking pk, const uint8 *in, Size in_bytes,
                       uint64 *mig_min_tid, uint64 *mig_max_tid,
                       uint64 *mig_n_tids)
 {
-    Size    bloom_bytes = (PG_TRE_BLOOM_TUPLE_BITS + 7) / 8;
+    const PgTreTidPacking pk = pg_tre_tid_packing(index);
+    Size    bloom_bytes = pg_tre_payload_bloom_bytes(index);
     sm_t *smap;
     Size    sm_size;
     bool    has_payload;
@@ -1604,7 +1603,7 @@ posting_leaf_inline_delete(Relation index, Buffer buf, BlockNumber blkno,
             if (blob_in == 0)
                 continue;
 
-            removed += repack_inline_posting(pg_tre_tid_packing(index),
+            removed += repack_inline_posting(index,
                                              inline_region + in_off, blob_in,
                                              scratch, leaf_budget,
                                              &blob_out, callback,
@@ -1699,7 +1698,7 @@ posting_leaf_delete(Relation index, Buffer buf, BlockNumber blkno,
     Page    page;
     PgTrePostingLeafHeader *hdr;
     sm_t *smap;
-    Size    bloom_bytes = (PG_TRE_BLOOM_TUPLE_BITS + 7) / 8;
+    Size    bloom_bytes = pg_tre_payload_bloom_bytes(index);
 
     /* surviving state */
     uint64 *keep_tids = NULL;
