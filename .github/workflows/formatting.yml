@@ -9,6 +9,7 @@ on:
       - '.clang-format-ignore'
       - '.github/workflows/formatting.yml'
       - 'Makefile'
+  workflow_dispatch:
 
 jobs:
   format-check-changed:

@@ -12,6 +12,7 @@ on:
       - 'sql/**'
       - 'pg_tre.control'
       - '.github/workflows/pgspot.yml'
+  workflow_dispatch:
 
 jobs:
   pgspot:
