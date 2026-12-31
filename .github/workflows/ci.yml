@@ -98,7 +98,11 @@ jobs:
           while read -r ver clu _; do
               [ -n "$ver" ] && sudo pg_dropcluster --stop "$ver" "$clu" || true
           done < <(pg_lsclusters -h)
-          sudo pg_createcluster ${{ matrix.pg }} main -p 5432 -- --auth-local=trust
+          # autovacuum: an autoanalyze snapshot holds back the page frees that
+          # the reclaim tests count.  jit: compiling encoding_matrix's many
+          # small queries takes minutes, and it is on by default before PG19.
+          sudo pg_createcluster ${{ matrix.pg }} main -p 5432 \
+              -o autovacuum=off -o jit=off -- --auth-local=trust
           sudo pg_ctlcluster ${{ matrix.pg }} main start
           # Wait for the server to accept connections before createdb.
           for i in $(seq 1 30); do
