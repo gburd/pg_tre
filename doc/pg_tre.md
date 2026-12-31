@@ -104,7 +104,7 @@ Compiled regex pattern with approximate-match metadata.
 **Constructors:**
 ```sql
 tre_pattern(pattern text) → tre_pattern
-  -- Creates pattern with default max_cost (GUC pg_tre.default_max_cost, default 3)
+  -- Creates an exact pattern (max_cost 0)
 
 tre_pattern(pattern text, max_cost int) → tre_pattern
   -- Creates pattern with explicit max edit-distance budget
@@ -314,8 +314,8 @@ All GUCs use the `pg_tre.` prefix.
 #### Query Behavior
 
 ```sql
-SET pg_tre.default_max_cost = 3;  -- Default edit distance when unspecified
-SET pg_tre.max_extraction_fanout = 256;  -- Max trigram disjuncts per query
+SET pg_tre.default_max_cost = 3;  -- Has no effect: tre_pattern(text) always uses 0
+SET pg_tre.max_extraction_fanout = 4096;  -- Max trigram disjuncts per query
 ```
 
 #### Safety Limits (DoS Protection)
