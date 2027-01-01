@@ -6,9 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [4.6.9] - 2027-01-01 - Fix: two server crashes and several ways to miss rows
 
-**No on-disk change.**  REINDEX is needed only for an index that already
+**No on-disk change.**  Upgrade from 4.6.8 with `ALTER EXTENSION pg_tre
+UPDATE`.  The fixes need the new library, so restart sessions that have
+the old one loaded.  REINDEX is needed only for an index that already
 lost rows to one of the two merge bugs marked below.
 
 ### Fixed: crashes

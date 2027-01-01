@@ -1,8 +1,16 @@
 # pg_tre status
 
-Released: **4.6.8** (2026-12).  See
+Released: **4.6.9** (2027-01).  See
 `CHANGELOG.md` for full release notes and `doc/design.md` for the
 architecture this file tracks against.
+
+4.6.9 fixes two server crashes (a NULL pattern that the planner cannot
+remove, and a very long fuzzy pattern) and several ways to miss rows: a
+scan that overlaps a VACUUM, a damaged posting read as empty, `ORDER BY
+<@>` through the index, and, with `flush_to_run`, more than 127 runs.
+`<@>` now applies a pattern's edit weights, and a back-reference in a
+fuzzy pattern is an error.  No on-disk change; REINDEX only an index that
+already lost rows to a merge (see `CHANGELOG.md`).
 
 4.6.8 fixes a false corruption error: since 4.1.0, an index built by
 pg_tre 1.6.0 through 2.x raised "corrupt inline sparsemap" for any query
